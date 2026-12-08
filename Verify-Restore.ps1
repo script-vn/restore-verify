@@ -300,7 +300,7 @@ FROM @r ORDER BY id;
         [void]$sqlOut.AppendLine($s.Query + ';')
     }
 } else { [void]$sqlOut.AppendLine("SELECT N'Bản restore không có bảng phù hợp để đối chiếu' AS thong_bao;") }
-$sqlOut.ToString() | Out-File (Join-Path $outDir 'doi-chieu-server-chinh.sql') -Encoding utf8
+($sqlOut.ToString() -replace "`r?`n", "`r`n") | Out-File (Join-Path $outDir 'doi-chieu-server-chinh.sql') -Encoding utf8
 $fp | Select-Object Id, Database, Table, Column, Tu, Den, Rows, Max, Chk, Query | Export-Csv (Join-Path $outDir 'fingerprint.csv') -NoTypeInformation -Encoding UTF8
 
 # ---------------- 4. Kết luận ----------------
