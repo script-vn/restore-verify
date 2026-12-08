@@ -14,7 +14,7 @@ Older Windows Server (TLS error):
 [Net.ServicePointManager]::SecurityProtocol='Tls12'; irm https://raw.githubusercontent.com/script-vn/restore-verify/main/run.ps1 | iex
 ```
 
-The script asks for the backup time, optional DBCC CHECKDB, and SQL login if Windows auth is not sysadmin.
+The script asks for the backup time and SQL login if Windows auth is not sysadmin. Quick mode by default (indexed date columns only); add DBCC CHECKDB with `-CheckDb` when running the file directly.
 
 ## What it does
 
@@ -40,7 +40,7 @@ Creates `TONG-HOP.html` + `TONG-HOP.csv`.
 ## Independent evidence: compare with production
 
 The script auto-selects the most active tables (latest timestamps close to backup time, indexed date column),
-counts rows in a window of 3 days up to 10 minutes before the backup point, and writes
+counts rows in a window of 1 day up to 10 minutes before the backup point, and writes
 `doi-chieu-server-chinh.sql` into the report folder.
 
 Open that file in SSMS connected to the **production** server and press F5 (read-only, `WITH (NOLOCK)`, index seeks).

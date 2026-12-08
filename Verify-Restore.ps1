@@ -13,7 +13,7 @@
    -ToleranceHours      Dữ liệu mới nhất được phép cũ hơn giờ backup bao nhiêu giờ (mặc định 24).
    -SqlLogin            Đăng nhập SQL bằng user/pass thay vì Windows.
    -SqlInstance         Mặc định "." (instance mặc định trên máy). Named instance: ".\TEN".
-   -CheckDb             Chạy thêm DBCC CHECKDB (PHYSICAL_ONLY) - lâu hơn, chứng minh DB không hỏng.
+   -CheckDb             Chạy thêm DBCC CHECKDB (PHYSICAL_ONLY) - RẤT LÂU với DB lớn, mặc định KHÔNG chạy.
    -NoSafety            KHÔNG tắt SQL Agent/Veeam/cloudbase-init (mặc định là CÓ tắt).
 
  Script CHỈ ĐỌC dữ liệu. Việc duy nhất nó thay đổi: Stop + Disable các service
@@ -32,8 +32,8 @@ param(
     [switch]$NoSafety,
     [int]$TopColumns = 5,
     [int]$MaxColumnsPerDb = 40,
-    [int64]$MaxScanRows = 2000000,
-    [int]$CompareDays = 3,
+    [int64]$MaxScanRows = 100000,   # bảng không có index trên cột ngày: chỉ đọc nếu nhỏ hơn mức này
+    [int]$CompareDays = 1,
     [int]$CompareTables = 12,
     [string]$OutRoot = [Environment]::GetFolderPath('Desktop')
 )
@@ -50,9 +50,6 @@ if (-not $PSBoundParameters.ContainsKey('ExpectedBackupTime')) {
         if ([datetime]::TryParse($ans, $inv, [Globalization.DateTimeStyles]::None, [ref]$tmp)) { $ExpectedBackupTime = $tmp; break }
         Write-Host 'Sai dinh dang, nhap lai theo kieu yyyy-MM-dd HH:mm' -ForegroundColor Yellow
     }
-}
-if (-not $PSBoundParameters.ContainsKey('CheckDb')) {
-    if ((Read-Host 'Chay them DBCC CHECKDB (kiem tra DB khong hong, lau hon)? (y/N)') -match '^(y|c)') { $CheckDb = [switch]$true }
 }
 $checkedAt = Get-Date
 $outDir = Join-Path $OutRoot ("RestoreCheck_{0}_{1}" -f $env:COMPUTERNAME, $checkedAt.ToString('yyyyMMdd_HHmm'))
