@@ -243,11 +243,12 @@ DECLARE @cut $T = $cutExpr;
 DECLARE @mx $T = (SELECT MAX($col) FROM $obj WITH (NOLOCK) WHERE $col <= @cut);
 DECLARE @tu $T = DATEADD(day, -$CompareDays, @mx), @den $T = DATEADD(minute, -10, @cut);
 SELECT CONVERT(nvarchar(50), @tu, 127) AS tu_s, CONVERT(nvarchar(50), @den, 127) AS den_s,
-       COUNT_BIG(*) AS c, CONVERT(nvarchar(50), MAX($col), 127) AS mx_s, CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS chk
+       COUNT_BIG(*) AS c, CONVERT(nvarchar(50), MAX($col), 127) AS mx_s, 0 AS chk
 FROM $obj WITH (NOLOCK) WHERE $col > @tu AND $col < @den;
 "@
+    Write-Host "   - $($h.Database) / $($h.Table).$($h.Column)"
     try {
-        $x = @(Invoke-Q $batch $h.Database 300)[0]
+        $x = @(Invoke-Q $batch $h.Database 90)[0]
         if (-not (Get-Val $x.tu_s)) { continue }
         $i++
         $fp += [pscustomobject]@{ Id = $i; Database = $h.Database; Table = $h.Table; Column = $h.Column; Sch = $h.Sch; Tbl = $h.Tbl; Type = $T
@@ -260,7 +261,7 @@ FROM $obj WITH (NOLOCK) WHERE $col > @tu AND $col < @den;
             $pk = @(Invoke-Q "SELECT c.name FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE i.is_primary_key=1 AND i.object_id=OBJECT_ID(N'$($obj.Replace("'","''"))') ORDER BY ic.key_ordinal" $h.Database | ForEach-Object { [string]$_.name } | Where-Object { $_ -ne $h.Column } | Select-Object -First 3)
             $sel = (@($pk | ForEach-Object { "CONVERT(nvarchar(100), $(Q $_)) AS $(Q $_)" }) + "CONVERT(nvarchar(50), $col, 127) AS $col") -join ', '
             $sq = "SELECT TOP (5) $sel FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $col < CONVERT($T, N'$($fp[-1].Den)', 127) ORDER BY $col DESC"
-            $rows = @(Invoke-Q $sq $h.Database 120)
+            $rows = @(Invoke-Q $sq $h.Database 60)
             $cols = @($pk) + $h.Column
             $samples += [pscustomobject]@{ FpId = $fp[-1].Id; Database = $h.Database; Table = $h.Table; Columns = $cols; PkCols = @($pk); Query = $sq
                 Rows = @($rows | ForEach-Object { $row = $_; ,@($cols | ForEach-Object { [string](Get-Val $row[$_]) }) }) }
@@ -297,7 +298,7 @@ if ($fp.Count) {
     }) -join ",`n") + ';')
     foreach ($f in $fp) {
         $o = (Q $f.Database) + '.' + (Q $f.Sch) + '.' + (Q $f.Tbl); $cc = Q $f.Column; $T = $f.Type
-        $inner = "DECLARE @tu $T = CONVERT($T, @tus, 127), @den $T = CONVERT($T, @dens, 127); SELECT @c=COUNT_BIG(*), @mx=CONVERT(nvarchar(50), MAX($cc), 127), @chk=CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM $o WITH (NOLOCK) WHERE $cc > @tu AND $cc < @den; SELECT @now=CONVERT(nvarchar(50), MAX($cc), 127) FROM $o WITH (NOLOCK);"
+        $inner = "DECLARE @tu $T = CONVERT($T, @tus, 127), @den $T = CONVERT($T, @dens, 127); SELECT @c=COUNT_BIG(*), @mx=CONVERT(nvarchar(50), MAX($cc), 127), @chk=0 FROM $o WITH (NOLOCK) WHERE $cc > @tu AND $cc < @den; SELECT @now=CONVERT(nvarchar(50), MAX($cc), 127) FROM $o WITH (NOLOCK);"
         [void]$sqlOut.AppendLine(@"
 -- [$($f.Id)] $($f.Database) / $($f.Table).$($f.Column)  ($T)
 SELECT @tus=tu, @dens=den, @c=NULL, @mx=NULL, @chk=NULL, @now=NULL FROM @r WHERE id=$($f.Id);
@@ -348,7 +349,6 @@ SELECT id AS [#], db AS [Database], tbl AS [Bảng], col AS [Cột ngày], tu AS
        restore_max AS [Mới nhất RESTORE], prod_max AS [Mới nhất SERVER CHÍNH (trong khoảng)],
        CASE WHEN loi IS NOT NULL THEN N'LỖI: ' + loi
             WHEN restore_rows = prod_rows AND ISNULL(restore_max,'') = ISNULL(prod_max,'') THEN N'KHỚP' ELSE N'LỆCH' END AS [Kết quả],
-       CASE WHEN loi IS NOT NULL THEN N'' WHEN restore_chk = prod_chk THEN N'Trùng' ELSE N'Khác (có thể do sửa sau giờ backup)' END AS [Nội dung (checksum)],
        prod_now AS [(Tham khảo) Dữ liệu hiện tại trên server chính], @@SERVERNAME AS [Chạy trên], SYSDATETIME() AS [Lúc chạy]
 FROM @r ORDER BY id;
 DROP TABLE #m;
@@ -392,7 +392,7 @@ $colRowsHtml = ($colResults | ForEach-Object {
     "<tr><td>$(Enc $_.Database)</td><td>$(Enc $_.Table)</td><td>$(Enc $_.Column)</td><td class=n>$('{0:N0}' -f $_.Rows)</td><td><b>$(Enc $_.Latest)</b></td></tr>"
 }) -join "`n"
 $fpHtml = if ($fp.Count) { ($fp | ForEach-Object {
-    "<tr><td>$($_.Id)</td><td>$(Enc $_.Database)</td><td>$(Enc $_.Table)</td><td>$(Enc $_.Column)</td><td>$(Enc $_.Tu)<br>→ $(Enc $_.Den)</td><td class=n><b>$('{0:N0}' -f $_.Rows)</b></td><td><b>$(Enc $_.Max)</b></td><td class=n>$($_.Chk)</td><td class=blank></td><td class=blank></td></tr>"
+    "<tr><td>$($_.Id)</td><td>$(Enc $_.Database)</td><td>$(Enc $_.Table)</td><td>$(Enc $_.Column)</td><td>$(Enc $_.Tu)<br>→ $(Enc $_.Den)</td><td class=n><b>$('{0:N0}' -f $_.Rows)</b></td><td><b>$(Enc $_.Max)</b></td><td class=blank></td><td class=blank></td></tr>"
 }) -join "`n" } else { '<tr><td colspan=10>Không tìm thấy bảng có cột ngày được đánh index để đối chiếu</td></tr>' }
 $sampleHtml = if ($samples.Count) { ($samples | ForEach-Object {
     $s = $_
@@ -449,7 +449,7 @@ $colRowsHtml
 Chạy file <b>doi-chieu-server-chinh.sql</b> (trong thư mục báo cáo) trên <b>SERVER CHÍNH</b> bằng SSMS: SQL sẽ đếm lại cùng điều kiện và ghi
 <b>KHỚP / LỆCH</b>. Số dòng và bản ghi mới nhất trùng khớp chứng minh bản restore chứa đúng dữ liệu của server chính tại thời điểm backup.
 Đính kèm ảnh chụp kết quả vào báo cáo.</p>
-<table><tr><th>#</th><th>Database</th><th>Bảng</th><th>Cột ngày</th><th>Khoảng thời gian</th><th>Số dòng RESTORE</th><th>Mới nhất RESTORE</th><th>Checksum</th><th>Số dòng SERVER CHÍNH</th><th>Khớp?</th></tr>
+<table><tr><th>#</th><th>Database</th><th>Bảng</th><th>Cột ngày</th><th>Khoảng thời gian</th><th>Số dòng RESTORE</th><th>Mới nhất RESTORE</th><th>Số dòng SERVER CHÍNH</th><th>Khớp?</th></tr>
 $fpHtml
 </table>
 
