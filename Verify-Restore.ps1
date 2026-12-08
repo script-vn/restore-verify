@@ -33,6 +33,8 @@ param(
     [int]$TopColumns = 5,
     [int]$MaxColumnsPerDb = 40,
     [int64]$MaxScanRows = 2000000,
+    [int]$CompareDays = 3,
+    [int]$CompareTables = 12,
     [string]$OutRoot = [Environment]::GetFolderPath('Desktop')
 )
 $ErrorActionPreference = 'Stop'
@@ -179,7 +181,7 @@ foreach ($d in $dbs) {
                 $obj = (Q $p.sch) + '.' + (Q $p.tbl); $col = Q $p.col
                 try {
                     $mx = Get-Val (@(Invoke-Q "SELECT CONVERT(datetime2(0), MAX($col)) AS mx FROM $obj WITH (NOLOCK) WHERE $col <= CONVERT(datetime2(0),'$limit',126)" $name 60)[0].mx)
-                    if ($mx) { $found += [pscustomobject]@{ Database = $name; Table = "$($p.sch).$($p.tbl)"; Column = [string]$p.col; Rows = [int64]$p.row_count; Latest = [datetime]$mx } }
+                    if ($mx) { $found += [pscustomobject]@{ Database = $name; Table = "$($p.sch).$($p.tbl)"; Column = [string]$p.col; Rows = [int64]$p.row_count; Latest = [datetime]$mx; Sch = [string]$p.sch; Tbl = [string]$p.tbl; Indexed = [int]$p.indexed } }
                 } catch { }
             }
             $top = @($found | Sort-Object Latest -Descending | Select-Object -First $TopColumns)
@@ -194,6 +196,94 @@ foreach ($d in $dbs) {
     } else { $r.Note = 'Database không ONLINE' }
     $dbResults += [pscustomobject]$r
 }
+
+# ---------------- 3b. Bảng "nóng" + vân tay dữ liệu để đối chiếu với server chính ----------------
+# Tự chọn bảng có dữ liệu mới nhất sát giờ backup (bảng giao dịch/log), cột ngày có index -> query nhẹ khi chạy trên server chính.
+Write-Host '== [3b] Lay van tay du lieu de doi chieu server chinh' -ForegroundColor Cyan
+function L([datetime]$dt) { "CONVERT(datetime2(0),'" + $dt.ToString('yyyy-MM-ddTHH:mm:ss') + "',126)" }
+$hot = @($colResults | Where-Object { $_.Indexed -eq 1 } | Group-Object Database | ForEach-Object {
+        @($_.Group | Group-Object Table | ForEach-Object { $_.Group | Sort-Object Latest -Descending | Select-Object -First 1 }) |
+            Sort-Object Latest -Descending | Select-Object -First 2
+    } | Sort-Object Latest -Descending | Select-Object -First $CompareTables)
+$fp = @(); $samples = @(); $i = 0; $sampledDb = @{}
+foreach ($h in $hot) {
+    $obj = (Q $h.Sch) + '.' + (Q $h.Tbl); $col = Q $h.Column
+    $den = $h.Latest.AddMinutes(-10); $tu = $h.Latest.AddDays(-$CompareDays)   # bỏ 10 phút sát giờ backup (giao dịch đang ghi dở)
+    $where = "$col > $(L $tu) AND $col < $(L $den)"
+    try {
+        $x = @(Invoke-Q "SELECT COUNT_BIG(*) AS c, CONVERT(datetime2(0), MAX($col)) AS mx, CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS chk FROM $obj WITH (NOLOCK) WHERE $where" $h.Database 300)[0]
+        $i++
+        $fp += [pscustomobject]@{ Id = $i; Database = $h.Database; Table = $h.Table; Column = $h.Column; Sch = $h.Sch; Tbl = $h.Tbl
+            Tu = $tu; Den = $den; Rows = [int64]$x.c; Max = [datetime]$x.mx; Chk = if (Get-Val $x.chk) { [int]$x.chk } else { 0 }
+            Query = "SELECT COUNT_BIG(*), MAX($col) FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $where" }
+    } catch { Write-Warning "Bo qua $($h.Database).$($h.Table): $($_.Exception.Message)"; continue }
+    # Mẫu 5 bản ghi mới nhất (chỉ khoá chính + cột ngày, không lấy dữ liệu khách hàng) - 1 bảng mỗi DB
+    if (-not $sampledDb.ContainsKey($h.Database)) {
+        try {
+            $pk = @(Invoke-Q "SELECT c.name FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE i.is_primary_key=1 AND i.object_id=OBJECT_ID(N'$($obj.Replace("'","''"))') ORDER BY ic.key_ordinal" $h.Database | ForEach-Object { [string]$_.name } | Where-Object { $_ -ne $h.Column } | Select-Object -First 3)
+            $sel = (@($pk | ForEach-Object { "CONVERT(nvarchar(100), $(Q $_)) AS $(Q $_)" }) + "CONVERT(nvarchar(30), $col, 120) AS $col") -join ', '
+            $sq = "SELECT TOP (5) $sel FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $col < $(L $den) ORDER BY $col DESC"
+            $rows = @(Invoke-Q $sq $h.Database 120)
+            $cols = @($pk) + $h.Column
+            $samples += [pscustomobject]@{ Database = $h.Database; Table = $h.Table; Columns = $cols; Query = $sq
+                Rows = @($rows | ForEach-Object { $row = $_; ,@($cols | ForEach-Object { [string](Get-Val $row[$_]) }) }) }
+            $sampledDb[$h.Database] = $true
+        } catch { Write-Warning "Khong lay duoc mau $($h.Database).$($h.Table): $($_.Exception.Message)" }
+    }
+}
+
+# File SQL đối chiếu: chạy trên SERVER CHÍNH, kết quả tự so sánh và ghi KHỚP / LỆCH
+$sqlOut = New-Object System.Text.StringBuilder
+[void]$sqlOut.AppendLine(@"
+/* =====================================================================
+   ĐỐI CHIẾU BẢN RESTORE VỚI SERVER CHÍNH  -  CHỈ ĐỌC (SELECT ... WITH NOLOCK)
+   Tạo tự động bởi Verify-Restore.ps1 trên $env:COMPUTERNAME lúc $(Format-Dt $checkedAt)
+   CÁCH DÙNG: mở SSMS kết nối SERVER CHÍNH (KHÔNG phải bản restore), mở file này, bấm F5,
+   chụp màn hình kết quả (thấy tên server ở thanh trạng thái) đưa vào báo cáo.
+   Số liệu cột RESTORE được ghi sẵn bên dưới; SQL sẽ đếm lại trên server chính và so sánh.
+   ===================================================================== */
+SET NOCOUNT ON;
+DECLARE @r TABLE (id int PRIMARY KEY, db sysname, tbl nvarchar(300), col sysname, tu datetime2(0), den datetime2(0),
+    restore_rows bigint, restore_max datetime2(0), restore_chk int,
+    prod_rows bigint NULL, prod_max datetime2(0) NULL, prod_chk int NULL, prod_now datetime2(0) NULL, loi nvarchar(2000) NULL);
+DECLARE @tu datetime2(0), @den datetime2(0), @c bigint, @mx datetime2(0), @chk int, @now datetime2(0);
+"@)
+if ($fp.Count) {
+    [void]$sqlOut.AppendLine('INSERT @r (id, db, tbl, col, tu, den, restore_rows, restore_max, restore_chk) VALUES')
+    [void]$sqlOut.AppendLine((($fp | ForEach-Object {
+        " ($($_.Id), N'$($_.Database.Replace("'","''"))', N'$($_.Table.Replace("'","''"))', N'$($_.Column.Replace("'","''"))', $(L $_.Tu), $(L $_.Den), $($_.Rows), $(L $_.Max), $($_.Chk))"
+    }) -join ",`n") + ';')
+    foreach ($f in $fp) {
+        $o = (Q $f.Database) + '.' + (Q $f.Sch) + '.' + (Q $f.Tbl); $cc = Q $f.Column
+        $inner = "SELECT @c=COUNT_BIG(*), @mx=CONVERT(datetime2(0),MAX($cc)), @chk=CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM $o WITH (NOLOCK) WHERE $cc > @tu AND $cc < @den; SELECT @now=CONVERT(datetime2(0),MAX($cc)) FROM $o WITH (NOLOCK);"
+        [void]$sqlOut.AppendLine(@"
+-- [$($f.Id)] $($f.Database) / $($f.Table).$($f.Column)
+SELECT @tu=tu, @den=den, @c=NULL, @mx=NULL, @chk=NULL, @now=NULL FROM @r WHERE id=$($f.Id);
+BEGIN TRY
+    EXEC sp_executesql N'$($inner.Replace("'","''"))',
+        N'@tu datetime2(0), @den datetime2(0), @c bigint OUTPUT, @mx datetime2(0) OUTPUT, @chk int OUTPUT, @now datetime2(0) OUTPUT',
+        @tu=@tu, @den=@den, @c=@c OUTPUT, @mx=@mx OUTPUT, @chk=@chk OUTPUT, @now=@now OUTPUT;
+    UPDATE @r SET prod_rows=@c, prod_max=@mx, prod_chk=ISNULL(@chk,0), prod_now=@now WHERE id=$($f.Id);
+END TRY BEGIN CATCH UPDATE @r SET loi=ERROR_MESSAGE() WHERE id=$($f.Id); END CATCH;
+"@)
+    }
+    [void]$sqlOut.AppendLine(@"
+SELECT id AS [#], db AS [Database], tbl AS [Bảng], col AS [Cột ngày], tu AS [Từ], den AS [Đến (trước giờ backup 10 phút)],
+       restore_rows AS [Số dòng RESTORE], prod_rows AS [Số dòng SERVER CHÍNH],
+       restore_max AS [Mới nhất RESTORE], prod_max AS [Mới nhất SERVER CHÍNH],
+       CASE WHEN loi IS NOT NULL THEN N'LỖI: ' + loi
+            WHEN restore_rows = prod_rows AND restore_max = prod_max THEN N'KHỚP' ELSE N'LỆCH' END AS [Kết quả],
+       CASE WHEN loi IS NOT NULL THEN N'' WHEN restore_chk = prod_chk THEN N'Trùng' ELSE N'Khác (có thể do sửa sau giờ backup)' END AS [Nội dung (checksum)],
+       prod_now AS [Mới nhất HIỆN TẠI trên server chính], @@SERVERNAME AS [Chạy trên], SYSDATETIME() AS [Lúc chạy]
+FROM @r ORDER BY id;
+"@)
+    foreach ($s in $samples) {
+        [void]$sqlOut.AppendLine("-- Mẫu 5 bản ghi mới nhất tới giờ backup: $($s.Database) / $($s.Table)  (so với mục 'Mẫu dữ liệu' trong báo cáo restore)")
+        [void]$sqlOut.AppendLine($s.Query + ';')
+    }
+} else { [void]$sqlOut.AppendLine("SELECT N'Bản restore không có bảng phù hợp để đối chiếu' AS thong_bao;") }
+$sqlOut.ToString() | Out-File (Join-Path $outDir 'doi-chieu-server-chinh.sql') -Encoding utf8
+$fp | Select-Object Id, Database, Table, Column, Tu, Den, Rows, Max, Chk, Query | Export-Csv (Join-Path $outDir 'fingerprint.csv') -NoTypeInformation -Encoding UTF8
 
 # ---------------- 4. Kết luận ----------------
 $overall = $dbResults | Where-Object { $_.Latest } | Sort-Object Latest -Descending | Select-Object -First 1
@@ -227,6 +317,15 @@ $dbRowsHtml = ($dbResults | ForEach-Object {
 $colRowsHtml = ($colResults | ForEach-Object {
     "<tr><td>$(Enc $_.Database)</td><td>$(Enc $_.Table)</td><td>$(Enc $_.Column)</td><td class=n>$('{0:N0}' -f $_.Rows)</td><td><b>$(Enc $_.Latest)</b></td></tr>"
 }) -join "`n"
+$fpHtml = if ($fp.Count) { ($fp | ForEach-Object {
+    "<tr><td>$($_.Id)</td><td>$(Enc $_.Database)</td><td>$(Enc $_.Table)</td><td>$(Enc $_.Column)</td><td>$(Enc $_.Tu)<br>→ $(Enc $_.Den)</td><td class=n><b>$('{0:N0}' -f $_.Rows)</b></td><td><b>$(Enc $_.Max)</b></td><td class=n>$($_.Chk)</td><td class=blank></td><td class=blank></td></tr>"
+}) -join "`n" } else { '<tr><td colspan=10>Không tìm thấy bảng có cột ngày được đánh index để đối chiếu</td></tr>' }
+$sampleHtml = if ($samples.Count) { ($samples | ForEach-Object {
+    $s = $_
+    $head = ($s.Columns | ForEach-Object { "<th>$(Enc $_)</th>" }) -join ''
+    $body = ($s.Rows | ForEach-Object { '<tr>' + (($_ | ForEach-Object { "<td>$(Enc $_)</td>" }) -join '') + '</tr>' }) -join ''
+    "<p><b>$(Enc $s.Database) / $(Enc $s.Table)</b></p><table><tr>$head</tr>$body</table><p class=q>$(Enc $s.Query)</p>"
+}) -join "`n" } else { '<p>Không có mẫu.</p>' }
 $safeHtml = if ($safety.Count) { ($safety | ForEach-Object { "<tr><td>$(Enc $_.Service)</td><td>$(Enc $_.Truoc)</td><td>$(Enc $_.Sau)</td></tr>" }) -join "`n" } else { '<tr><td colspan=3>Không thực hiện (-NoSafety) hoặc không có service nào</td></tr>' }
 
 $html = @"
@@ -238,6 +337,7 @@ table{border-collapse:collapse;width:100%} th,td{border:1px solid #d0d7de;paddin
 th{background:#f6f8fa} td.n{text-align:right} .kv td:first-child{width:260px;background:#f6f8fa;font-weight:600}
 .verdict{display:inline-block;padding:6px 16px;color:#fff;font-size:18px;font-weight:700;border-radius:4px;background:$color}
 .sign{margin-top:40px;display:flex;justify-content:space-around;text-align:center} .sign div{width:40%}
+td.blank{min-width:90px} p.q{font-family:Consolas,monospace;font-size:11px;color:#57606a;word-break:break-all}
 @media print{body{margin:10mm} h2{page-break-after:avoid} tr{page-break-inside:avoid}}
 </style></head><body>
 <h1>BIÊN BẢN KIỂM TRA KHÔI PHỤC BACKUP SERVER</h1>
@@ -269,7 +369,19 @@ $dbRowsHtml
 $colRowsHtml
 </table>
 
-<h2>4. Biện pháp an toàn đã áp dụng trên server restore</h2>
+<h2>4. Đối chiếu với server chính (bằng chứng độc lập)</h2>
+<p>Script tự chọn các bảng có dữ liệu mới nhất sát giờ backup, đếm số dòng trong $CompareDays ngày trước giờ backup trên bản restore.
+Chạy file <b>doi-chieu-server-chinh.sql</b> (trong thư mục báo cáo) trên <b>SERVER CHÍNH</b> bằng SSMS: SQL sẽ đếm lại cùng điều kiện và ghi
+<b>KHỚP / LỆCH</b>. Số dòng và bản ghi mới nhất trùng khớp chứng minh bản restore chứa đúng dữ liệu của server chính tại thời điểm backup.
+Đính kèm ảnh chụp kết quả vào báo cáo.</p>
+<table><tr><th>#</th><th>Database</th><th>Bảng</th><th>Cột ngày</th><th>Khoảng thời gian</th><th>Số dòng RESTORE</th><th>Mới nhất RESTORE</th><th>Checksum</th><th>Số dòng SERVER CHÍNH</th><th>Khớp?</th></tr>
+$fpHtml
+</table>
+
+<h2>5. Mẫu dữ liệu thật trên bản restore (5 bản ghi mới nhất, chỉ khoá chính + ngày)</h2>
+$sampleHtml
+
+<h2>6. Biện pháp an toàn đã áp dụng trên server restore</h2>
 <table><tr><th>Service</th><th>Trước</th><th>Sau</th></tr>
 $safeHtml
 </table>
@@ -286,4 +398,5 @@ Stop-Transcript | Out-Null
 Write-Host ''
 Write-Host "KET LUAN: $verdict   | Du lieu moi nhat: $(Format-Dt $overall.Latest)   | Snapshot: $(Format-Dt $snapTime)" -ForegroundColor Yellow
 Write-Host "Bao cao: $reportPath" -ForegroundColor Green
+Write-Host "Buoc tiep: mo file doi-chieu-server-chinh.sql trong SSMS ket noi SERVER CHINH, F5, chup man hinh ket qua." -ForegroundColor Green
 Start-Process $reportPath

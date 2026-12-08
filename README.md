@@ -36,3 +36,13 @@ powershell -ExecutionPolicy Bypass -File .\Merge-RestoreReports.ps1 -Path "D:\Re
 ```
 
 Creates `TONG-HOP.html` + `TONG-HOP.csv`.
+
+## Independent evidence: compare with production
+
+The script auto-selects the most active tables (latest timestamps close to backup time, indexed date column),
+counts rows in a window of 3 days up to 10 minutes before the backup point, and writes
+`doi-chieu-server-chinh.sql` into the report folder.
+
+Open that file in SSMS connected to the **production** server and press F5 (read-only, `WITH (NOLOCK)`, index seeks).
+It recounts with identical filters and prints **KHỚP / LỆCH** (match / mismatch) per table, plus the 5 latest
+records to compare against the "sample data" section of the restore report. Screenshot it for the report.
