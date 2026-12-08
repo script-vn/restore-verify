@@ -41,6 +41,12 @@ $ErrorActionPreference = 'Stop'
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
     Write-Host 'Can mo PowerShell bang "Run as administrator" roi chay lai.' -ForegroundColor Red; return
 }
+Write-Host ''
+Write-Host '!!! Script nay TAT SQL Agent / Veeam tren may dang chay. CHI chay tren SERVER RESTORE, KHONG chay tren server chinh.' -ForegroundColor Red
+Write-Host "    May hien tai: $env:COMPUTERNAME" -ForegroundColor Yellow
+if (-not $NoSafety -and (Read-Host 'Day la SERVER RESTORE? Go RESTORE de tiep tuc') -cne 'RESTORE') {
+    Write-Host 'Da huy. Khong thay doi gi.' -ForegroundColor Yellow; return
+}
 $inv = [Globalization.CultureInfo]::InvariantCulture
 if (-not $PSBoundParameters.ContainsKey('ExpectedBackupTime')) {
     while ($true) {
