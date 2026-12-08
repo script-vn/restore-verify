@@ -28,15 +28,18 @@ The script asks for the backup time and SQL login if Windows auth is not sysadmi
 
 Read-only on data (`SELECT ... WITH (NOLOCK)`). Only service start modes are changed.
 
-## Combine many servers
+## Final report (with production screenshots)
 
-Collect all `RestoreCheck_*` folders into one directory, then:
+1. Put the screenshots of the production comparison result (`.png`/`.jpg`) into each server's `RestoreCheck_*` folder.
+2. Collect all `RestoreCheck_*` folders into one directory, then run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\Merge-RestoreReports.ps1 -Path "D:\RestoreReports\2026-12"
+irm https://raw.githubusercontent.com/script-vn/restore-verify/main/Merge-RestoreReports.ps1 -OutFile .\merge.ps1
+powershell -ExecutionPolicy Bypass -File .\merge.ps1 -Path "D:\RestoreReports\2026-12"
 ```
 
-Creates `TONG-HOP.html` + `TONG-HOP.csv`.
+Creates `report-final.html` per server (restore report + screenshot appendix), and `TONG-HOP.html` / `TONG-HOP.csv`
+(summary table, sign-off block, screenshots of every server - print to PDF).
 
 ## Independent evidence: compare with production
 
