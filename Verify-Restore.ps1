@@ -90,6 +90,11 @@ function Get-Val($v) { if ($null -eq $v -or $v -is [DBNull]) { $null } else { $v
 function Format-Dt($v) { $v = Get-Val $v; if ($null -eq $v) { '' } elseif ($v -is [datetime]) { $v.ToString('yyyy-MM-dd HH:mm:ss') } else { [string]$v } }
 function Enc($v) { [System.Net.WebUtility]::HtmlEncode((Format-Dt $v)) }
 function Q([string]$n) { '[' + $n.Replace(']', ']]') + ']' }
+# Biểu thức SQL cùng KIỂU với cột, biểu diễn giờ địa phương $dt (datetimeoffset -> gắn múi giờ của server)
+function Get-LocalExpr([string]$T, [datetime]$dt) {
+    $lit = "CONVERT(datetime2(0),'" + $dt.ToString('yyyy-MM-ddTHH:mm:ss') + "',126)"
+    if ($T -like 'datetimeoffset*') { "TODATETIMEOFFSET($lit, DATEPART(TZOFFSET, SYSDATETIMEOFFSET()))" } else { "CONVERT($T, $lit)" }
+}
 
 # ---------------- 1. An toàn: tắt những thứ có thể đụng hệ thống thật ----------------
 $safety = @()
@@ -153,7 +158,8 @@ ORDER BY d.name
 $candSql = @"
 SELECT s.name AS sch, t.name AS tbl, c.name AS col,
        ISNULL((SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id=t.object_id AND p.index_id IN (0,1)),0) AS row_count,
-       CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns ic WHERE ic.object_id=t.object_id AND ic.column_id=c.column_id AND ic.key_ordinal=1) THEN 1 ELSE 0 END AS indexed
+       CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns ic WHERE ic.object_id=t.object_id AND ic.column_id=c.column_id AND ic.key_ordinal=1) THEN 1 ELSE 0 END AS indexed,
+       ty.name AS tname, c.scale AS tscale
 FROM sys.tables t
 JOIN sys.schemas s ON s.schema_id=t.schema_id
 JOIN sys.columns c ON c.object_id=t.object_id
@@ -186,9 +192,11 @@ foreach ($d in $dbs) {
             $found = @()
             foreach ($p in $pick) {
                 $obj = (Q $p.sch) + '.' + (Q $p.tbl); $col = Q $p.col
+                $T = if ($p.tname -in 'datetime2', 'datetimeoffset') { "$($p.tname)($($p.tscale))" } else { [string]$p.tname }
+                $disp = if ($T -like 'datetimeoffset*') { "CONVERT(datetime2(0), SWITCHOFFSET(MAX($col), DATEPART(TZOFFSET, SYSDATETIMEOFFSET())))" } else { "CONVERT(datetime2(0), MAX($col))" }
                 try {
-                    $mx = Get-Val (@(Invoke-Q "SELECT CONVERT(datetime2(0), MAX($col)) AS mx FROM $obj WITH (NOLOCK) WHERE $col <= CONVERT(datetime2(0),'$limit',126)" $name 60)[0].mx)
-                    if ($mx) { $found += [pscustomobject]@{ Database = $name; Table = "$($p.sch).$($p.tbl)"; Column = [string]$p.col; Rows = [int64]$p.row_count; Latest = [datetime]$mx; Sch = [string]$p.sch; Tbl = [string]$p.tbl; Indexed = [int]$p.indexed } }
+                    $mx = Get-Val (@(Invoke-Q "SELECT $disp AS mx FROM $obj WITH (NOLOCK) WHERE $col <= $(Get-LocalExpr $T ([datetime]$limit))" $name 60)[0].mx)
+                    if ($mx) { $found += [pscustomobject]@{ Database = $name; Table = "$($p.sch).$($p.tbl)"; Column = [string]$p.col; Rows = [int64]$p.row_count; Latest = [datetime]$mx; Sch = [string]$p.sch; Tbl = [string]$p.tbl; Indexed = [int]$p.indexed; Type = $T } }
                 } catch { }
             }
             $top = @($found | Sort-Object Latest -Descending | Select-Object -First $TopColumns)
@@ -216,31 +224,42 @@ foreach ($d in $dbs) {
 }
 
 # ---------------- 3b. Bảng "nóng" + vân tay dữ liệu để đối chiếu với server chính ----------------
-# Tự chọn bảng có dữ liệu mới nhất sát giờ backup (bảng giao dịch/log), cột ngày có index -> query nhẹ khi chạy trên server chính.
+# Mốc cắt = GIỜ BACKUP (khai báo, hoặc thời điểm chụp từ event log). Mọi so sánh làm bằng KIỂU GỐC của cột
+# (datetimeoffset có múi giờ được xử lý đúng). Khoảng đếm: từ (bản ghi mới nhất trên restore - $CompareDays ngày)
+# tới (giờ backup - 10 phút) -> nếu server chính có thêm dòng trong khoảng này nghĩa là bản restore THIẾU dữ liệu.
 Write-Host '== [3b] Lay van tay du lieu de doi chieu server chinh' -ForegroundColor Cyan
-function L([datetime]$dt) { "CONVERT(datetime2(0),'" + $dt.ToString('yyyy-MM-ddTHH:mm:ss') + "',126)" }
-$hot = @($colResults | Where-Object { $_.Indexed -eq 1 } | Group-Object Database | ForEach-Object {
+$cutPoint = if ($null -ne $ExpectedBackupTime) { [datetime]$ExpectedBackupTime } elseif ($snapTime) { [datetime]$snapTime } else { $null }
+$cutLabel = if ($null -ne $ExpectedBackupTime) { 'giờ backup khai báo' } elseif ($snapTime) { 'thời điểm chụp (event log)' } else { 'bản ghi mới nhất của từng bảng' }
+$hot = @($colResults | Where-Object { $_.Indexed -eq 1 -and $_.Type -ne 'date' } | Group-Object Database | ForEach-Object {
         @($_.Group | Group-Object Table | ForEach-Object { $_.Group | Sort-Object Latest -Descending | Select-Object -First 1 }) |
             Sort-Object Latest -Descending | Select-Object -First 2
     } | Sort-Object Latest -Descending | Select-Object -First $CompareTables)
 $fp = @(); $samples = @(); $i = 0; $sampledDb = @{}
 foreach ($h in $hot) {
-    $obj = (Q $h.Sch) + '.' + (Q $h.Tbl); $col = Q $h.Column
-    $den = $h.Latest.AddMinutes(-10); $tu = $h.Latest.AddDays(-$CompareDays)   # bỏ 10 phút sát giờ backup (giao dịch đang ghi dở)
-    $where = "$col > $(L $tu) AND $col < $(L $den)"
+    $obj = (Q $h.Sch) + '.' + (Q $h.Tbl); $col = Q $h.Column; $T = $h.Type
+    $cutExpr = if ($cutPoint) { Get-LocalExpr $T $cutPoint } else { "(SELECT MAX($col) FROM $obj WITH (NOLOCK) WHERE $col <= $(Get-LocalExpr $T ([datetime]$limit))))" }
+    $batch = @"
+DECLARE @cut $T = $cutExpr;
+DECLARE @mx $T = (SELECT MAX($col) FROM $obj WITH (NOLOCK) WHERE $col <= @cut);
+DECLARE @tu $T = DATEADD(day, -$CompareDays, @mx), @den $T = DATEADD(minute, -10, @cut);
+SELECT CONVERT(nvarchar(50), @tu, 127) AS tu_s, CONVERT(nvarchar(50), @den, 127) AS den_s,
+       COUNT_BIG(*) AS c, CONVERT(nvarchar(50), MAX($col), 127) AS mx_s, CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS chk
+FROM $obj WITH (NOLOCK) WHERE $col > @tu AND $col < @den;
+"@
     try {
-        $x = @(Invoke-Q "SELECT COUNT_BIG(*) AS c, CONVERT(datetime2(0), MAX($col)) AS mx, CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS chk FROM $obj WITH (NOLOCK) WHERE $where" $h.Database 300)[0]
+        $x = @(Invoke-Q $batch $h.Database 300)[0]
+        if (-not (Get-Val $x.tu_s)) { continue }
         $i++
-        $fp += [pscustomobject]@{ Id = $i; Database = $h.Database; Table = $h.Table; Column = $h.Column; Sch = $h.Sch; Tbl = $h.Tbl
-            Tu = $tu; Den = $den; Rows = [int64]$x.c; Max = [datetime]$x.mx; Chk = if (Get-Val $x.chk) { [int]$x.chk } else { 0 }
-            Query = "SELECT COUNT_BIG(*), MAX($col) FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $where" }
+        $fp += [pscustomobject]@{ Id = $i; Database = $h.Database; Table = $h.Table; Column = $h.Column; Sch = $h.Sch; Tbl = $h.Tbl; Type = $T
+            Tu = [string]$x.tu_s; Den = [string]$x.den_s; Rows = [int64]$x.c; Max = [string](Get-Val $x.mx_s); Chk = if (Get-Val $x.chk) { [int]$x.chk } else { 0 }
+            Query = "SELECT COUNT_BIG(*), MAX($col) FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $col > CONVERT($T, N'$($x.tu_s)', 127) AND $col < CONVERT($T, N'$($x.den_s)', 127)" }
     } catch { Write-Warning "Bo qua $($h.Database).$($h.Table): $($_.Exception.Message)"; continue }
-    # Mẫu 5 bản ghi mới nhất (chỉ khoá chính + cột ngày, không lấy dữ liệu khách hàng) - 1 bảng mỗi DB
+    # Mẫu 5 bản ghi mới nhất trước giờ backup (chỉ khoá chính + cột ngày, không lấy dữ liệu khách hàng) - 1 bảng mỗi DB
     if (-not $sampledDb.ContainsKey($h.Database)) {
         try {
             $pk = @(Invoke-Q "SELECT c.name FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE i.is_primary_key=1 AND i.object_id=OBJECT_ID(N'$($obj.Replace("'","''"))') ORDER BY ic.key_ordinal" $h.Database | ForEach-Object { [string]$_.name } | Where-Object { $_ -ne $h.Column } | Select-Object -First 3)
-            $sel = (@($pk | ForEach-Object { "CONVERT(nvarchar(100), $(Q $_)) AS $(Q $_)" }) + "CONVERT(nvarchar(30), $col, 120) AS $col") -join ', '
-            $sq = "SELECT TOP (5) $sel FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $col < $(L $den) ORDER BY $col DESC"
+            $sel = (@($pk | ForEach-Object { "CONVERT(nvarchar(100), $(Q $_)) AS $(Q $_)" }) + "CONVERT(nvarchar(50), $col, 127) AS $col") -join ', '
+            $sq = "SELECT TOP (5) $sel FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $col < CONVERT($T, N'$($fp[-1].Den)', 127) ORDER BY $col DESC"
             $rows = @(Invoke-Q $sq $h.Database 120)
             $cols = @($pk) + $h.Column
             $samples += [pscustomobject]@{ Database = $h.Database; Table = $h.Table; Columns = $cols; Query = $sq
@@ -251,57 +270,61 @@ foreach ($h in $hot) {
 }
 
 # File SQL đối chiếu: chạy trên SERVER CHÍNH, kết quả tự so sánh và ghi KHỚP / LỆCH
+function S([string]$v) { "N'" + $v.Replace("'", "''") + "'" }
 $sqlOut = New-Object System.Text.StringBuilder
 [void]$sqlOut.AppendLine(@"
 /* =====================================================================
    ĐỐI CHIẾU BẢN RESTORE VỚI SERVER CHÍNH  -  CHỈ ĐỌC (SELECT ... WITH NOLOCK)
    Tạo tự động bởi Verify-Restore.ps1 trên $env:COMPUTERNAME lúc $(Format-Dt $checkedAt)
+   Mốc cắt: $(Format-Dt $cutPoint) ($cutLabel), trừ 10 phút.
    CÁCH DÙNG: mở SSMS kết nối SERVER CHÍNH (KHÔNG phải bản restore), mở file này, bấm F5,
    chụp màn hình kết quả (thấy tên server ở thanh trạng thái) đưa vào báo cáo.
-   Số liệu cột RESTORE được ghi sẵn bên dưới; SQL sẽ đếm lại trên server chính và so sánh.
+   Số liệu cột RESTORE được ghi sẵn bên dưới; SQL đếm lại CÙNG khoảng thời gian trên server chính.
+   KHỚP  = server chính có đúng số dòng đó trong khoảng trước giờ backup -> bản restore đủ dữ liệu.
+   LỆCH  = server chính có nhiều/ít dòng hơn trong cùng khoảng -> xem cột chênh lệch.
    ===================================================================== */
 SET NOCOUNT ON;
-DECLARE @r TABLE (id int PRIMARY KEY, db sysname, tbl nvarchar(300), col sysname, tu datetime2(0), den datetime2(0),
-    restore_rows bigint, restore_max datetime2(0), restore_chk int,
-    prod_rows bigint NULL, prod_max datetime2(0) NULL, prod_chk int NULL, prod_now datetime2(0) NULL, loi nvarchar(2000) NULL);
-DECLARE @tu datetime2(0), @den datetime2(0), @c bigint, @mx datetime2(0), @chk int, @now datetime2(0);
+DECLARE @r TABLE (id int PRIMARY KEY, db sysname, tbl nvarchar(300), col sysname, kieu sysname, tu nvarchar(50), den nvarchar(50),
+    restore_rows bigint, restore_max nvarchar(50), restore_chk int,
+    prod_rows bigint NULL, prod_max nvarchar(50) NULL, prod_chk int NULL, prod_now nvarchar(50) NULL, loi nvarchar(2000) NULL);
+DECLARE @tus nvarchar(50), @dens nvarchar(50), @c bigint, @mx nvarchar(50), @chk int, @now nvarchar(50);
 "@)
 if ($fp.Count) {
-    [void]$sqlOut.AppendLine('INSERT @r (id, db, tbl, col, tu, den, restore_rows, restore_max, restore_chk) VALUES')
+    [void]$sqlOut.AppendLine('INSERT @r (id, db, tbl, col, kieu, tu, den, restore_rows, restore_max, restore_chk) VALUES')
     [void]$sqlOut.AppendLine((($fp | ForEach-Object {
-        " ($($_.Id), N'$($_.Database.Replace("'","''"))', N'$($_.Table.Replace("'","''"))', N'$($_.Column.Replace("'","''"))', $(L $_.Tu), $(L $_.Den), $($_.Rows), $(L $_.Max), $($_.Chk))"
+        " ($($_.Id), $(S $_.Database), $(S $_.Table), $(S $_.Column), $(S $_.Type), $(S $_.Tu), $(S $_.Den), $($_.Rows), $(if ($_.Max) { S $_.Max } else { 'NULL' }), $($_.Chk))"
     }) -join ",`n") + ';')
     foreach ($f in $fp) {
-        $o = (Q $f.Database) + '.' + (Q $f.Sch) + '.' + (Q $f.Tbl); $cc = Q $f.Column
-        $inner = "SELECT @c=COUNT_BIG(*), @mx=CONVERT(datetime2(0),MAX($cc)), @chk=CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM $o WITH (NOLOCK) WHERE $cc > @tu AND $cc < @den; SELECT @now=CONVERT(datetime2(0),MAX($cc)) FROM $o WITH (NOLOCK);"
+        $o = (Q $f.Database) + '.' + (Q $f.Sch) + '.' + (Q $f.Tbl); $cc = Q $f.Column; $T = $f.Type
+        $inner = "DECLARE @tu $T = CONVERT($T, @tus, 127), @den $T = CONVERT($T, @dens, 127); SELECT @c=COUNT_BIG(*), @mx=CONVERT(nvarchar(50), MAX($cc), 127), @chk=CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM $o WITH (NOLOCK) WHERE $cc > @tu AND $cc < @den; SELECT @now=CONVERT(nvarchar(50), MAX($cc), 127) FROM $o WITH (NOLOCK);"
         [void]$sqlOut.AppendLine(@"
--- [$($f.Id)] $($f.Database) / $($f.Table).$($f.Column)
-SELECT @tu=tu, @den=den, @c=NULL, @mx=NULL, @chk=NULL, @now=NULL FROM @r WHERE id=$($f.Id);
+-- [$($f.Id)] $($f.Database) / $($f.Table).$($f.Column)  ($T)
+SELECT @tus=tu, @dens=den, @c=NULL, @mx=NULL, @chk=NULL, @now=NULL FROM @r WHERE id=$($f.Id);
 BEGIN TRY
     EXEC sp_executesql N'$($inner.Replace("'","''"))',
-        N'@tu datetime2(0), @den datetime2(0), @c bigint OUTPUT, @mx datetime2(0) OUTPUT, @chk int OUTPUT, @now datetime2(0) OUTPUT',
-        @tu=@tu, @den=@den, @c=@c OUTPUT, @mx=@mx OUTPUT, @chk=@chk OUTPUT, @now=@now OUTPUT;
+        N'@tus nvarchar(50), @dens nvarchar(50), @c bigint OUTPUT, @mx nvarchar(50) OUTPUT, @chk int OUTPUT, @now nvarchar(50) OUTPUT',
+        @tus=@tus, @dens=@dens, @c=@c OUTPUT, @mx=@mx OUTPUT, @chk=@chk OUTPUT, @now=@now OUTPUT;
     UPDATE @r SET prod_rows=@c, prod_max=@mx, prod_chk=ISNULL(@chk,0), prod_now=@now WHERE id=$($f.Id);
 END TRY BEGIN CATCH UPDATE @r SET loi=ERROR_MESSAGE() WHERE id=$($f.Id); END CATCH;
 "@)
     }
     [void]$sqlOut.AppendLine(@"
-SELECT id AS [#], db AS [Database], tbl AS [Bảng], col AS [Cột ngày], tu AS [Từ], den AS [Đến (trước giờ backup 10 phút)],
-       restore_rows AS [Số dòng RESTORE], prod_rows AS [Số dòng SERVER CHÍNH],
-       restore_max AS [Mới nhất RESTORE], prod_max AS [Mới nhất SERVER CHÍNH],
+SELECT id AS [#], db AS [Database], tbl AS [Bảng], col AS [Cột ngày], tu AS [Từ], den AS [Đến (giờ backup - 10 phút)],
+       restore_rows AS [Số dòng RESTORE], prod_rows AS [Số dòng SERVER CHÍNH], prod_rows - restore_rows AS [Chênh lệch],
+       restore_max AS [Mới nhất RESTORE], prod_max AS [Mới nhất SERVER CHÍNH (trong khoảng)],
        CASE WHEN loi IS NOT NULL THEN N'LỖI: ' + loi
-            WHEN restore_rows = prod_rows AND restore_max = prod_max THEN N'KHỚP' ELSE N'LỆCH' END AS [Kết quả],
+            WHEN restore_rows = prod_rows AND ISNULL(restore_max,'') = ISNULL(prod_max,'') THEN N'KHỚP' ELSE N'LỆCH' END AS [Kết quả],
        CASE WHEN loi IS NOT NULL THEN N'' WHEN restore_chk = prod_chk THEN N'Trùng' ELSE N'Khác (có thể do sửa sau giờ backup)' END AS [Nội dung (checksum)],
        prod_now AS [Mới nhất HIỆN TẠI trên server chính], @@SERVERNAME AS [Chạy trên], SYSDATETIME() AS [Lúc chạy]
 FROM @r ORDER BY id;
 "@)
     foreach ($s in $samples) {
-        [void]$sqlOut.AppendLine("-- Mẫu 5 bản ghi mới nhất tới giờ backup: $($s.Database) / $($s.Table)  (so với mục 'Mẫu dữ liệu' trong báo cáo restore)")
+        [void]$sqlOut.AppendLine("-- Mẫu 5 bản ghi mới nhất trước giờ backup: $($s.Database) / $($s.Table)  (phải trùng mục 'Mẫu dữ liệu' trong báo cáo restore)")
         [void]$sqlOut.AppendLine($s.Query + ';')
     }
 } else { [void]$sqlOut.AppendLine("SELECT N'Bản restore không có bảng phù hợp để đối chiếu' AS thong_bao;") }
 ($sqlOut.ToString() -replace "`r?`n", "`r`n") | Out-File (Join-Path $outDir 'doi-chieu-server-chinh.sql') -Encoding utf8
-$fp | Select-Object Id, Database, Table, Column, Tu, Den, Rows, Max, Chk, Query | Export-Csv (Join-Path $outDir 'fingerprint.csv') -NoTypeInformation -Encoding UTF8
+$fp | Select-Object Id, Database, Table, Column, Type, Tu, Den, Rows, Max, Chk, Query | Export-Csv (Join-Path $outDir 'fingerprint.csv') -NoTypeInformation -Encoding UTF8
 
 # ---------------- 4. Kết luận ----------------
 $overall = $dbResults | Where-Object { $_.Latest } | Sort-Object Latest -Descending | Select-Object -First 1
@@ -391,7 +414,7 @@ $colRowsHtml
 </table>
 
 <h2>4. Đối chiếu với server chính (bằng chứng độc lập)</h2>
-<p>Script tự chọn các bảng có dữ liệu mới nhất sát giờ backup, đếm số dòng trong $CompareDays ngày trước giờ backup trên bản restore.
+<p>Script tự chọn các bảng có dữ liệu mới nhất sát giờ backup. Mốc cắt: <b>$(Enc $cutPoint)</b> ($cutLabel) trừ 10 phút. Khoảng đếm: từ $CompareDays ngày trước bản ghi mới nhất trên restore tới mốc cắt.
 Chạy file <b>doi-chieu-server-chinh.sql</b> (trong thư mục báo cáo) trên <b>SERVER CHÍNH</b> bằng SSMS: SQL sẽ đếm lại cùng điều kiện và ghi
 <b>KHỚP / LỆCH</b>. Số dòng và bản ghi mới nhất trùng khớp chứng minh bản restore chứa đúng dữ liệu của server chính tại thời điểm backup.
 Đính kèm ảnh chụp kết quả vào báo cáo.</p>

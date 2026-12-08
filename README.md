@@ -41,7 +41,7 @@ Creates `TONG-HOP.html` + `TONG-HOP.csv`.
 ## Independent evidence: compare with production
 
 The script auto-selects the most active tables (latest timestamps close to backup time, indexed date column),
-counts rows in a window of 1 day up to 10 minutes before the backup point, and writes
+counts rows from 1 day before the latest restored record up to the backup time minus 10 minutes, using each column's native type (datetimeoffset time zones handled), and writes
 `doi-chieu-server-chinh.sql` into the report folder.
 
 Open that file in SSMS connected to the **production** server and press F5 (read-only, `WITH (NOLOCK)`, index seeks).
