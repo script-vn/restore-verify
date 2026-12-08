@@ -22,8 +22,9 @@ The script asks for the backup time and SQL login if Windows auth is not sysadmi
    (so the restored copy cannot run jobs/backups/mail against production). Remote-access tools are not touched.
 2. **Evidence**: server info, snapshot point (last Windows event before restore boot), per-database state,
    size, backup history (msdb), latest datetime values found in user tables.
-3. **Verdict**: PASS if all databases are ONLINE (and CHECKDB OK if run) and latest data >= backup time - 24h.
-4. **Output**: `Desktop\RestoreCheck_<COMPUTER>_<time>\` -> `report.html`, `summary.csv`, `databases.csv`, `latest-data.csv`, `log.txt`.
+3. **Quick file check** (seconds): database + files ONLINE, `msdb.dbo.suspect_pages` empty, no error 823/824/825 in SQL errorlog, `DBCC CHECKALLOC`, last known good CHECKDB from the boot page.
+4. **Verdict**: PASS if all quick checks pass (and CHECKDB OK if run) and latest data >= backup time - 24h.
+5. **Output**: `Desktop\RestoreCheck_<COMPUTER>_<time>\` -> `report.html`, `summary.csv`, `databases.csv`, `latest-data.csv`, `log.txt`.
 
 Read-only on data (`SELECT ... WITH (NOLOCK)`). Only service start modes are changed.
 

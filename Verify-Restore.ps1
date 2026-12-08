@@ -155,6 +155,10 @@ JOIN sys.types ty ON ty.user_type_id=c.user_type_id
 WHERE t.is_ms_shipped=0 AND ty.name IN ('datetime','datetime2','smalldatetime','datetimeoffset','date')
 "@
 
+# Kiểm tra nhanh tình trạng file DB (thay cho CHECKDB đầy đủ)
+$suspect = @{}; try { foreach ($sp in @(Invoke-Q "SELECT DB_NAME(database_id) AS db, COUNT(*) AS n FROM msdb.dbo.suspect_pages GROUP BY database_id")) { $suspect[[string]$sp.db] = [int]$sp.n } } catch {}
+$badFiles = @{}; foreach ($bf in @(Invoke-Q "SELECT DB_NAME(database_id) AS db, name, state_desc FROM sys.master_files WHERE state_desc <> 'ONLINE' AND database_id > 4")) { $badFiles[[string]$bf.db] += "$($bf.name)=$($bf.state_desc) " }
+$errLog = @(); try { $errLog = @(Invoke-Q "EXEC sys.xp_readerrorlog 0, 1, N'Error: 82'" | Where-Object { $_.Text -match 'Error: 82[345],' }) } catch {}
 $dbResults = @(); $colResults = @()
 foreach ($d in $dbs) {
     $name = [string]$d.name
@@ -163,7 +167,7 @@ foreach ($d in $dbs) {
         Database = $name; State = [string]$d.state_desc; Recovery = [string]$d.recovery_model_desc; SizeMB = $d.size_mb
         Tables = 0; Rows = 0; Latest = $null; LatestSource = ''
         LastFull = Get-Val $d.last_full; LastDiff = Get-Val $d.last_diff; LastLog = Get-Val $d.last_log; LastVss = Get-Val $d.last_vss
-        CheckDb = 'Không chạy'; Note = ''
+        CheckDb = 'Không chạy'; QuickCheck = ''; LastGoodCheckDb = ''; Note = ''
     }
     if ($r.State -eq 'ONLINE') {
         try {
@@ -185,12 +189,23 @@ foreach ($d in $dbs) {
             $colResults += $top
             if ($top.Count) { $r.Latest = $top[0].Latest; $r.LatestSource = "$($top[0].Table).$($top[0].Column)" } else { $r.Note = 'Không tìm thấy cột ngày giờ có dữ liệu' }
         } catch { $r.Note = 'Lỗi đọc: ' + $_.Exception.Message }
+        $issues = @(); $notes = @()
+        if ($badFiles.ContainsKey($name)) { $issues += "File không ONLINE: $($badFiles[$name])" }
+        if ($suspect.ContainsKey($name)) { $issues += "suspect_pages có $($suspect[$name]) trang lỗi" }
+        if ($r.Note -like 'Lỗi đọc*') { $issues += $r.Note }
+        try { [void](Invoke-Q "DBCC CHECKALLOC($(Q $name)) WITH NO_INFOMSGS" 'master' 600) }
+        catch { if ($_.Exception.Message -match 'timeout|Timeout') { $notes += 'CHECKALLOC quá 10 phút, bỏ qua' } else { $issues += 'CHECKALLOC: ' + $_.Exception.Message } }
+        $r.QuickCheck = if ($issues.Count) { 'LỖI: ' + ($issues -join '; ') } else { 'OK' + $(if ($notes.Count) { ' (' + ($notes -join '; ') + ')' }) }
+        try {
+            $lk = @(Invoke-Q "DBCC DBINFO($(Q $name)) WITH TABLERESULTS, NO_INFOMSGS") | Where-Object { $_.Field -eq 'dbi_dbccLastKnownGood' } | Select-Object -First 1
+            if ($lk) { $v = [string]$lk.VALUE; $r.LastGoodCheckDb = if ($v -like '1900-01-01*') { 'Chưa từng chạy' } else { $v } }
+        } catch {}
         if ($CheckDb) {
             Write-Host "     CHECKDB..."
             try { [void](Invoke-Q "DBCC CHECKDB($(Q $name)) WITH PHYSICAL_ONLY, NO_INFOMSGS" 'master' 0); $r.CheckDb = 'OK' }
             catch { $r.CheckDb = 'LỖI: ' + $_.Exception.Message }
         }
-    } else { $r.Note = 'Database không ONLINE' }
+    } else { $r.Note = 'Database không ONLINE'; $r.QuickCheck = 'LỖI: database ' + $r.State }
     $dbResults += [pscustomobject]$r
 }
 
@@ -288,6 +303,8 @@ $reasons = @()
 $bad = @($dbResults | Where-Object { $_.State -ne 'ONLINE' })
 if ($bad.Count) { $reasons += "DB không ONLINE: " + (($bad | ForEach-Object Database) -join ', ') }
 if ($CheckDb) { $cf = @($dbResults | Where-Object { $_.State -eq 'ONLINE' -and $_.CheckDb -ne 'OK' }); if ($cf.Count) { $reasons += "CHECKDB lỗi: " + (($cf | ForEach-Object Database) -join ', ') } }
+$qf = @($dbResults | Where-Object { $_.QuickCheck -like 'LỖI*' }); if ($qf.Count) { $reasons += "File DB có lỗi: " + (($qf | ForEach-Object Database) -join ', ') }
+if ($errLog.Count) { $reasons += "SQL errorlog có $($errLog.Count) lỗi đọc file (823/824/825)" }
 if (-not $overall) { $reasons += 'Không tìm thấy dữ liệu có ngày giờ' }
 if ($reasons.Count) { $verdict = 'KHÔNG ĐẠT' }
 elseif ($null -ne $ExpectedBackupTime) {
@@ -309,7 +326,7 @@ $dbResults  | Export-Csv (Join-Path $outDir 'databases.csv') -NoTypeInformation 
 $colResults | Export-Csv (Join-Path $outDir 'latest-data.csv') -NoTypeInformation -Encoding UTF8
 
 $dbRowsHtml = ($dbResults | ForEach-Object {
-    "<tr><td>$(Enc $_.Database)</td><td>$(Enc $_.State)</td><td class=n>$(Enc $_.SizeMB)</td><td class=n>$(Enc $_.Tables)</td><td class=n>$('{0:N0}' -f [int64]$_.Rows)</td><td><b>$(Enc $_.Latest)</b><br><small>$(Enc $_.LatestSource)</small></td><td>$(Enc $_.LastFull)</td><td>$(Enc $_.LastDiff)</td><td>$(Enc $_.LastLog)</td><td>$(Enc $_.LastVss)</td><td>$(Enc $_.CheckDb)</td><td>$(Enc $_.Note)</td></tr>"
+    "<tr><td>$(Enc $_.Database)</td><td>$(Enc $_.State)</td><td class=n>$(Enc $_.SizeMB)</td><td class=n>$(Enc $_.Tables)</td><td class=n>$('{0:N0}' -f [int64]$_.Rows)</td><td><b>$(Enc $_.Latest)</b><br><small>$(Enc $_.LatestSource)</small></td><td>$(Enc $_.LastFull)</td><td>$(Enc $_.LastDiff)</td><td>$(Enc $_.LastLog)</td><td>$(Enc $_.LastVss)</td><td>$(Enc $_.QuickCheck)$(if ($_.CheckDb -ne 'Không chạy') { '<br>CHECKDB: ' + (Enc $_.CheckDb) })</td><td>$(Enc $_.LastGoodCheckDb)</td><td>$(Enc $_.Note)</td></tr>"
 }) -join "`n"
 $colRowsHtml = ($colResults | ForEach-Object {
     "<tr><td>$(Enc $_.Database)</td><td>$(Enc $_.Table)</td><td>$(Enc $_.Column)</td><td class=n>$('{0:N0}' -f $_.Rows)</td><td><b>$(Enc $_.Latest)</b></td></tr>"
@@ -353,11 +370,12 @@ td.blank{min-width:90px} p.q{font-family:Consolas,monospace;font-size:11px;color
 <tr><td>Thời điểm chụp backup (sự kiện Windows cuối cùng trước restore)</td><td><b>$(Enc $snapTime)</b></td></tr>
 <tr><td>Giờ của bản backup (khai báo)</td><td>$(Enc $ExpectedBackupTime)</td></tr>
 <tr><td>Dữ liệu mới nhất tìm thấy</td><td><b>$(Enc $overall.Latest)</b> &nbsp; ($(Enc $summary.LatestSource))</td></tr>
+<tr><td>SQL errorlog từ lúc khởi động (lỗi đọc file 823/824/825)</td><td>$(if ($errLog.Count) { "<b style='color:#cf222e'>$($errLog.Count) lỗi</b>" } else { 'Không có lỗi' })</td></tr>
 <tr><td>Login SQL dùng để kiểm tra</td><td>$(Enc $sqlInfo.login_name) (sysadmin: $(Enc $sqlInfo.is_sysadmin))</td></tr>
 </table>
 
 <h2>2. Danh sách database</h2>
-<table><tr><th>Database</th><th>Trạng thái</th><th>Dung lượng MB</th><th>Số bảng</th><th>Số dòng</th><th>Dữ liệu mới nhất</th><th>Full backup cuối (SQL)</th><th>Diff cuối</th><th>Log cuối</th><th>Snapshot/VSS cuối (Veeam)</th><th>CHECKDB</th><th>Ghi chú</th></tr>
+<table><tr><th>Database</th><th>Trạng thái</th><th>Dung lượng MB</th><th>Số bảng</th><th>Số dòng</th><th>Dữ liệu mới nhất</th><th>Full backup cuối (SQL)</th><th>Diff cuối</th><th>Log cuối</th><th>Snapshot/VSS cuối (Veeam)</th><th>Kiểm tra file DB</th><th>CHECKDB tốt gần nhất (server gốc)</th><th>Ghi chú</th></tr>
 $dbRowsHtml
 </table>
 
