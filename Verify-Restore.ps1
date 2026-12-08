@@ -1,0 +1,289 @@
+﻿<#
+=====================================================================
+ VERIFY-RESTORE.PS1  -  Kiểm tra bản restore & xuất biên bản bằng chứng
+ Chạy TRÊN SERVER RESTORE (PowerShell - Run as Administrator):
+
+   Nhanh nhất (script tự hỏi thông tin):
+     irm https://raw.githubusercontent.com/script-vn/restore-verify/main/run.ps1 | iex
+   Hoặc chạy file với tham số:
+     powershell -ExecutionPolicy Bypass -File .\Verify-Restore.ps1 -ExpectedBackupTime "2026-12-08 05:00"
+
+ Tham số (bỏ trống thì script sẽ hỏi):
+   -ExpectedBackupTime  Giờ của bản backup đang restore. Dùng để chấm ĐẠT/KHÔNG ĐẠT.
+   -ToleranceHours      Dữ liệu mới nhất được phép cũ hơn giờ backup bao nhiêu giờ (mặc định 24).
+   -SqlLogin            Đăng nhập SQL bằng user/pass thay vì Windows.
+   -SqlInstance         Mặc định "." (instance mặc định trên máy). Named instance: ".\TEN".
+   -CheckDb             Chạy thêm DBCC CHECKDB (PHYSICAL_ONLY) - lâu hơn, chứng minh DB không hỏng.
+   -NoSafety            KHÔNG tắt SQL Agent/Veeam/cloudbase-init (mặc định là CÓ tắt).
+
+ Script CHỈ ĐỌC dữ liệu. Việc duy nhất nó thay đổi: Stop + Disable các service
+ có thể đụng hệ thống thật (SQL Agent, Veeam, cloudbase-init, windows_exporter)
+ và tạm dừng Database Mail. KHÔNG đụng UltraViewer.
+ Kết quả: thư mục RestoreCheck_<MÁY>_<giờ> trên Desktop (report.html, *.csv, log.txt)
+=====================================================================
+#>
+[CmdletBinding()]
+param(
+    [string]$SqlInstance = '.',
+    [switch]$SqlLogin,
+    [Nullable[datetime]]$ExpectedBackupTime,
+    [int]$ToleranceHours = 24,
+    [switch]$CheckDb,
+    [switch]$NoSafety,
+    [int]$TopColumns = 5,
+    [int]$MaxColumnsPerDb = 40,
+    [int64]$MaxScanRows = 2000000,
+    [string]$OutRoot = [Environment]::GetFolderPath('Desktop')
+)
+$ErrorActionPreference = 'Stop'
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
+    Write-Host 'Can mo PowerShell bang "Run as administrator" roi chay lai.' -ForegroundColor Red; return
+}
+$inv = [Globalization.CultureInfo]::InvariantCulture
+if (-not $PSBoundParameters.ContainsKey('ExpectedBackupTime')) {
+    while ($true) {
+        $ans = Read-Host 'Gio cua ban backup dang restore (vd 2026-12-08 05:00) - Enter de bo qua'
+        if (-not $ans) { break }
+        $tmp = [datetime]::MinValue
+        if ([datetime]::TryParse($ans, $inv, [Globalization.DateTimeStyles]::None, [ref]$tmp)) { $ExpectedBackupTime = $tmp; break }
+        Write-Host 'Sai dinh dang, nhap lai theo kieu yyyy-MM-dd HH:mm' -ForegroundColor Yellow
+    }
+}
+if (-not $PSBoundParameters.ContainsKey('CheckDb')) {
+    if ((Read-Host 'Chay them DBCC CHECKDB (kiem tra DB khong hong, lau hon)? (y/N)') -match '^(y|c)') { $CheckDb = [switch]$true }
+}
+$checkedAt = Get-Date
+$outDir = Join-Path $OutRoot ("RestoreCheck_{0}_{1}" -f $env:COMPUTERNAME, $checkedAt.ToString('yyyyMMdd_HHmm'))
+New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+Start-Transcript -Path (Join-Path $outDir 'log.txt') | Out-Null
+
+# ---------------- Kết nối SQL ----------------
+$csBase = "Data Source=$SqlInstance;Initial Catalog=master;Application Name=RestoreCheck;Connect Timeout=15;"
+$script:sqlCred = $null
+function Set-SqlLogin {
+    $c = Get-Credential -Message 'Tai khoan SQL (sysadmin)'
+    if (-not $c) { throw 'Chua nhap tai khoan SQL' }
+    $c.Password.MakeReadOnly()
+    $script:sqlCred = New-Object System.Data.SqlClient.SqlCredential($c.UserName, $c.Password)
+    $script:cs = $csBase
+}
+if ($SqlLogin) { Set-SqlLogin } else { $script:cs = $csBase + 'Integrated Security=SSPI;' }
+
+function Invoke-Q([string]$Sql, [string]$Db = 'master', [int]$Timeout = 120) {
+    $conn = New-Object System.Data.SqlClient.SqlConnection($script:cs)
+    if ($script:sqlCred) { $conn.Credential = $script:sqlCred }
+    $conn.Open()
+    try {
+        $conn.ChangeDatabase($Db)
+        $cmd = $conn.CreateCommand(); $cmd.CommandText = $Sql; $cmd.CommandTimeout = $Timeout
+        $dt = New-Object System.Data.DataTable
+        [void](New-Object System.Data.SqlClient.SqlDataAdapter($cmd)).Fill($dt)
+        $dt.Rows
+    } finally { $conn.Close() }
+}
+function Get-Val($v) { if ($null -eq $v -or $v -is [DBNull]) { $null } else { $v } }
+function Format-Dt($v) { $v = Get-Val $v; if ($null -eq $v) { '' } elseif ($v -is [datetime]) { $v.ToString('yyyy-MM-dd HH:mm:ss') } else { [string]$v } }
+function Enc($v) { [System.Net.WebUtility]::HtmlEncode((Format-Dt $v)) }
+function Q([string]$n) { '[' + $n.Replace(']', ']]') + ']' }
+
+# ---------------- 1. An toàn: tắt những thứ có thể đụng hệ thống thật ----------------
+$safety = @()
+if (-not $NoSafety) {
+    Write-Host '== [1] Tat service co the anh huong he thong that' -ForegroundColor Cyan
+    $names = 'SQLSERVERAGENT', 'SQLAgent$*', 'Veeam*', 'cloudbase-init', 'windows_exporter'
+    foreach ($svc in @(Get-Service -Name $names -ErrorAction SilentlyContinue)) {
+        $before = "$($svc.Status) / $($svc.StartType)"
+        try { Stop-Service $svc.Name -Force -ErrorAction Stop } catch { Write-Warning "Khong stop duoc $($svc.Name): $_" }
+        Set-Service $svc.Name -StartupType Disabled
+        $a = Get-Service $svc.Name
+        $safety += [pscustomobject]@{ Service = $svc.Name; Truoc = $before; Sau = "$($a.Status) / $($a.StartType)" }
+    }
+}
+
+# ---------------- 2. Thông tin server ----------------
+Write-Host '== [2] Thong tin server' -ForegroundColor Cyan
+$os   = Get-CimInstance Win32_OperatingSystem
+$boot = $os.LastBootUpTime
+$ips  = (@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress) -join ', '
+# Sự kiện cuối cùng của Windows TRƯỚC lần khởi động sau restore = thời điểm server gốc bị chụp backup
+$lastEvt = Get-WinEvent -FilterHashtable @{ LogName = 'System'; EndTime = $boot.AddMinutes(-1) } -MaxEvents 1 -ErrorAction SilentlyContinue
+$snapTime = if ($lastEvt) { $lastEvt.TimeCreated } else { $null }
+
+$infoSql = @"
+SELECT @@SERVERNAME AS server_name,
+       CONVERT(nvarchar(50), SERVERPROPERTY('ProductVersion')) AS ver,
+       CONVERT(nvarchar(100), SERVERPROPERTY('Edition')) AS edition,
+       (SELECT sqlserver_start_time FROM sys.dm_os_sys_info) AS start_time,
+       IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin, SUSER_SNAME() AS login_name
+"@
+$sqlInfo = $null
+try { $sqlInfo = @(Invoke-Q $infoSql)[0] } catch { Write-Warning "Khong vao duoc SQL bang tai khoan Windows: $($_.Exception.Message)" }
+if (-not $SqlLogin -and ($null -eq $sqlInfo -or $sqlInfo.is_sysadmin -ne 1)) {
+    if ($sqlInfo) { Write-Warning "Login $($sqlInfo.login_name) KHONG phai sysadmin - se thieu DB." }
+    if ((Read-Host 'Dang nhap SQL bang user/pass? (Y/n)') -notmatch '^(n|k)') {
+        Set-SqlLogin
+        $sqlInfo = @(Invoke-Q $infoSql)[0]
+    }
+}
+if ($null -eq $sqlInfo) { Stop-Transcript | Out-Null; throw 'Khong ket noi duoc SQL Server - kiem tra service MSSQL va tai khoan.' }
+$limit = ([datetime]$sqlInfo.start_time).ToString('yyyy-MM-ddTHH:mm:ss')   # bỏ qua dữ liệu "tương lai"
+
+if (-not $NoSafety) { try { [void](Invoke-Q 'EXEC msdb.dbo.sysmail_stop_sp;'); $safety += [pscustomobject]@{ Service = 'Database Mail'; Truoc = ''; Sau = 'Stopped' } } catch {} }
+
+# ---------------- 3. Từng database ----------------
+Write-Host '== [3] Kiem tra tung database' -ForegroundColor Cyan
+$dbs = @(Invoke-Q @"
+SELECT d.name, d.state_desc, d.recovery_model_desc,
+       CAST(SUM(CAST(mf.size AS bigint))*8/1024.0 AS decimal(18,1)) AS size_mb,
+       (SELECT MAX(backup_finish_date) FROM msdb.dbo.backupset b WHERE b.database_name=d.name AND b.type='D' AND b.is_snapshot=0) AS last_full,
+       (SELECT MAX(backup_finish_date) FROM msdb.dbo.backupset b WHERE b.database_name=d.name AND b.type='I') AS last_diff,
+       (SELECT MAX(backup_finish_date) FROM msdb.dbo.backupset b WHERE b.database_name=d.name AND b.type='L') AS last_log,
+       (SELECT MAX(backup_finish_date) FROM msdb.dbo.backupset b WHERE b.database_name=d.name AND b.is_snapshot=1) AS last_vss
+FROM sys.databases d JOIN sys.master_files mf ON mf.database_id = d.database_id
+WHERE d.database_id > 4
+GROUP BY d.name, d.state_desc, d.recovery_model_desc
+ORDER BY d.name
+"@)
+
+$candSql = @"
+SELECT s.name AS sch, t.name AS tbl, c.name AS col,
+       ISNULL((SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id=t.object_id AND p.index_id IN (0,1)),0) AS row_count,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns ic WHERE ic.object_id=t.object_id AND ic.column_id=c.column_id AND ic.key_ordinal=1) THEN 1 ELSE 0 END AS indexed
+FROM sys.tables t
+JOIN sys.schemas s ON s.schema_id=t.schema_id
+JOIN sys.columns c ON c.object_id=t.object_id
+JOIN sys.types ty ON ty.user_type_id=c.user_type_id
+WHERE t.is_ms_shipped=0 AND ty.name IN ('datetime','datetime2','smalldatetime','datetimeoffset','date')
+"@
+
+$dbResults = @(); $colResults = @()
+foreach ($d in $dbs) {
+    $name = [string]$d.name
+    Write-Host "   - $name ($($d.state_desc))"
+    $r = [ordered]@{
+        Database = $name; State = [string]$d.state_desc; Recovery = [string]$d.recovery_model_desc; SizeMB = $d.size_mb
+        Tables = 0; Rows = 0; Latest = $null; LatestSource = ''
+        LastFull = Get-Val $d.last_full; LastDiff = Get-Val $d.last_diff; LastLog = Get-Val $d.last_log; LastVss = Get-Val $d.last_vss
+        CheckDb = 'Không chạy'; Note = ''
+    }
+    if ($r.State -eq 'ONLINE') {
+        try {
+            $st = @(Invoke-Q "SELECT COUNT(DISTINCT t.object_id) AS n, ISNULL(SUM(p.rows),0) AS r FROM sys.tables t JOIN sys.partitions p ON p.object_id=t.object_id AND p.index_id IN (0,1) WHERE t.is_ms_shipped=0" $name)[0]
+            $r.Tables = $st.n; $r.Rows = $st.r
+            $pick = @(Invoke-Q $candSql $name) |
+                Where-Object { [int64]$_.row_count -gt 0 -and ($_.indexed -eq 1 -or [int64]$_.row_count -le $MaxScanRows) } |
+                Sort-Object @{ e = { $_.indexed }; Descending = $true }, @{ e = { [int64]$_.row_count }; Descending = $true } |
+                Select-Object -First $MaxColumnsPerDb
+            $found = @()
+            foreach ($p in $pick) {
+                $obj = (Q $p.sch) + '.' + (Q $p.tbl); $col = Q $p.col
+                try {
+                    $mx = Get-Val (@(Invoke-Q "SELECT CONVERT(datetime2(0), MAX($col)) AS mx FROM $obj WITH (NOLOCK) WHERE $col <= CONVERT(datetime2(0),'$limit',126)" $name 60)[0].mx)
+                    if ($mx) { $found += [pscustomobject]@{ Database = $name; Table = "$($p.sch).$($p.tbl)"; Column = [string]$p.col; Rows = [int64]$p.row_count; Latest = [datetime]$mx } }
+                } catch { }
+            }
+            $top = @($found | Sort-Object Latest -Descending | Select-Object -First $TopColumns)
+            $colResults += $top
+            if ($top.Count) { $r.Latest = $top[0].Latest; $r.LatestSource = "$($top[0].Table).$($top[0].Column)" } else { $r.Note = 'Không tìm thấy cột ngày giờ có dữ liệu' }
+        } catch { $r.Note = 'Lỗi đọc: ' + $_.Exception.Message }
+        if ($CheckDb) {
+            Write-Host "     CHECKDB..."
+            try { [void](Invoke-Q "DBCC CHECKDB($(Q $name)) WITH PHYSICAL_ONLY, NO_INFOMSGS" 'master' 0); $r.CheckDb = 'OK' }
+            catch { $r.CheckDb = 'LỖI: ' + $_.Exception.Message }
+        }
+    } else { $r.Note = 'Database không ONLINE' }
+    $dbResults += [pscustomobject]$r
+}
+
+# ---------------- 4. Kết luận ----------------
+$overall = $dbResults | Where-Object { $_.Latest } | Sort-Object Latest -Descending | Select-Object -First 1
+$reasons = @()
+$bad = @($dbResults | Where-Object { $_.State -ne 'ONLINE' })
+if ($bad.Count) { $reasons += "DB không ONLINE: " + (($bad | ForEach-Object Database) -join ', ') }
+if ($CheckDb) { $cf = @($dbResults | Where-Object { $_.State -eq 'ONLINE' -and $_.CheckDb -ne 'OK' }); if ($cf.Count) { $reasons += "CHECKDB lỗi: " + (($cf | ForEach-Object Database) -join ', ') } }
+if (-not $overall) { $reasons += 'Không tìm thấy dữ liệu có ngày giờ' }
+if ($reasons.Count) { $verdict = 'KHÔNG ĐẠT' }
+elseif ($null -ne $ExpectedBackupTime) {
+    $minOk = $ExpectedBackupTime.AddHours(-$ToleranceHours)
+    if ($overall.Latest -ge $minOk) { $verdict = 'ĐẠT' }
+    else { $verdict = 'KHÔNG ĐẠT'; $reasons += "Dữ liệu mới nhất ($(Format-Dt $overall.Latest)) cũ hơn mốc cho phép ($(Format-Dt $minOk))" }
+} else { $verdict = 'CẦN ĐỐI CHIẾU'; $reasons += 'Chưa nhập giờ backup, cần đối chiếu tay với giờ của bản backup' }
+$color = @{ 'ĐẠT' = '#1a7f37'; 'KHÔNG ĐẠT' = '#cf222e'; 'CẦN ĐỐI CHIẾU' = '#9a6700' }[$verdict]
+
+# ---------------- 5. Xuất báo cáo ----------------
+$summary = [pscustomobject]@{
+    Server = $env:COMPUTERNAME; SqlServerName = [string]$sqlInfo.server_name; IP = $ips
+    CheckedAt = Format-Dt $checkedAt; RestoreBoot = Format-Dt $boot; SnapshotPoint = Format-Dt $snapTime
+    ExpectedBackup = Format-Dt $ExpectedBackupTime; LatestData = Format-Dt $overall.Latest; LatestSource = if ($overall) { "$($overall.Database): $($overall.LatestSource)" } else { '' }
+    Databases = $dbResults.Count; Verdict = $verdict; Reasons = $reasons -join ' | '; CheckedBy = "$env:USERDOMAIN\$env:USERNAME"
+}
+$summary    | Export-Csv (Join-Path $outDir 'summary.csv') -NoTypeInformation -Encoding UTF8
+$dbResults  | Export-Csv (Join-Path $outDir 'databases.csv') -NoTypeInformation -Encoding UTF8
+$colResults | Export-Csv (Join-Path $outDir 'latest-data.csv') -NoTypeInformation -Encoding UTF8
+
+$dbRowsHtml = ($dbResults | ForEach-Object {
+    "<tr><td>$(Enc $_.Database)</td><td>$(Enc $_.State)</td><td class=n>$(Enc $_.SizeMB)</td><td class=n>$(Enc $_.Tables)</td><td class=n>$('{0:N0}' -f [int64]$_.Rows)</td><td><b>$(Enc $_.Latest)</b><br><small>$(Enc $_.LatestSource)</small></td><td>$(Enc $_.LastFull)</td><td>$(Enc $_.LastDiff)</td><td>$(Enc $_.LastLog)</td><td>$(Enc $_.LastVss)</td><td>$(Enc $_.CheckDb)</td><td>$(Enc $_.Note)</td></tr>"
+}) -join "`n"
+$colRowsHtml = ($colResults | ForEach-Object {
+    "<tr><td>$(Enc $_.Database)</td><td>$(Enc $_.Table)</td><td>$(Enc $_.Column)</td><td class=n>$('{0:N0}' -f $_.Rows)</td><td><b>$(Enc $_.Latest)</b></td></tr>"
+}) -join "`n"
+$safeHtml = if ($safety.Count) { ($safety | ForEach-Object { "<tr><td>$(Enc $_.Service)</td><td>$(Enc $_.Truoc)</td><td>$(Enc $_.Sau)</td></tr>" }) -join "`n" } else { '<tr><td colspan=3>Không thực hiện (-NoSafety) hoặc không có service nào</td></tr>' }
+
+$html = @"
+<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Biên bản kiểm tra restore - $(Enc $env:COMPUTERNAME)</title>
+<style>
+body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#1f2328}
+h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:22px 0 6px;border-bottom:2px solid #d0d7de;padding-bottom:3px}
+table{border-collapse:collapse;width:100%} th,td{border:1px solid #d0d7de;padding:4px 6px;vertical-align:top;text-align:left}
+th{background:#f6f8fa} td.n{text-align:right} .kv td:first-child{width:260px;background:#f6f8fa;font-weight:600}
+.verdict{display:inline-block;padding:6px 16px;color:#fff;font-size:18px;font-weight:700;border-radius:4px;background:$color}
+.sign{margin-top:40px;display:flex;justify-content:space-around;text-align:center} .sign div{width:40%}
+@media print{body{margin:10mm} h2{page-break-after:avoid} tr{page-break-inside:avoid}}
+</style></head><body>
+<h1>BIÊN BẢN KIỂM TRA KHÔI PHỤC BACKUP SERVER</h1>
+<div>Ngày kiểm tra: <b>$(Enc $checkedAt)</b> &nbsp;|&nbsp; Người kiểm tra: <b>$(Enc $summary.CheckedBy)</b></div>
+<p><span class="verdict">KẾT LUẬN: $verdict</span></p>
+<p>$((($reasons | ForEach-Object { Enc $_ }) -join '<br>'))</p>
+
+<h2>1. Thông tin server restore</h2>
+<table class="kv">
+<tr><td>Tên máy (Windows)</td><td>$(Enc $env:COMPUTERNAME)</td></tr>
+<tr><td>Tên SQL (@@SERVERNAME)</td><td>$(Enc $sqlInfo.server_name)</td></tr>
+<tr><td>IP</td><td>$(Enc $ips)</td></tr>
+<tr><td>Hệ điều hành</td><td>$(Enc $os.Caption)</td></tr>
+<tr><td>SQL Server</td><td>$(Enc $sqlInfo.ver) - $(Enc $sqlInfo.edition)</td></tr>
+<tr><td>Giờ khởi động sau restore</td><td>$(Enc $boot)</td></tr>
+<tr><td>Thời điểm chụp backup (sự kiện Windows cuối cùng trước restore)</td><td><b>$(Enc $snapTime)</b></td></tr>
+<tr><td>Giờ của bản backup (khai báo)</td><td>$(Enc $ExpectedBackupTime)</td></tr>
+<tr><td>Dữ liệu mới nhất tìm thấy</td><td><b>$(Enc $overall.Latest)</b> &nbsp; ($(Enc $summary.LatestSource))</td></tr>
+<tr><td>Login SQL dùng để kiểm tra</td><td>$(Enc $sqlInfo.login_name) (sysadmin: $(Enc $sqlInfo.is_sysadmin))</td></tr>
+</table>
+
+<h2>2. Danh sách database</h2>
+<table><tr><th>Database</th><th>Trạng thái</th><th>Dung lượng MB</th><th>Số bảng</th><th>Số dòng</th><th>Dữ liệu mới nhất</th><th>Full backup cuối (SQL)</th><th>Diff cuối</th><th>Log cuối</th><th>Snapshot/VSS cuối (Veeam)</th><th>CHECKDB</th><th>Ghi chú</th></tr>
+$dbRowsHtml
+</table>
+
+<h2>3. Bằng chứng dữ liệu mới nhất (top $TopColumns cột ngày giờ mỗi database)</h2>
+<table><tr><th>Database</th><th>Bảng</th><th>Cột</th><th>Số dòng</th><th>Giá trị mới nhất</th></tr>
+$colRowsHtml
+</table>
+
+<h2>4. Biện pháp an toàn đã áp dụng trên server restore</h2>
+<table><tr><th>Service</th><th>Trước</th><th>Sau</th></tr>
+$safeHtml
+</table>
+<p><small>Bỏ qua dữ liệu có ngày lớn hơn giờ SQL khởi động sau restore ($limit) để tránh cột ngày "tương lai" (hạn dùng, lịch hẹn...).
+Script chỉ đọc dữ liệu (SELECT ... WITH NOLOCK), không sửa database.</small></p>
+
+<div class="sign"><div>Người kiểm tra<br><br><br><br>.............................</div><div>Người phê duyệt<br><br><br><br>.............................</div></div>
+</body></html>
+"@
+$reportPath = Join-Path $outDir 'report.html'
+$html | Out-File $reportPath -Encoding utf8
+Stop-Transcript | Out-Null
+
+Write-Host ''
+Write-Host "KET LUAN: $verdict   | Du lieu moi nhat: $(Format-Dt $overall.Latest)   | Snapshot: $(Format-Dt $snapTime)" -ForegroundColor Yellow
+Write-Host "Bao cao: $reportPath" -ForegroundColor Green
+Start-Process $reportPath
