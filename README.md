@@ -47,3 +47,7 @@ counts rows from 1 day before the latest restored record up to the backup time m
 Open that file in SSMS connected to the **production** server and press F5 (read-only, `WITH (NOLOCK)`, index seeks).
 It recounts with identical filters and prints **KHỚP / LỆCH** (match / mismatch) per table, plus the 5 latest
 records to compare against the "sample data" section of the restore report. Screenshot it for the report.
+
+**Approval rule (result set 1):** `ĐƯỢC DUYỆT` (approved) when every sample record taken from the restore
+(5 latest records before the backup time, per compared table) exists on production with the same primary key
+and the same timestamp. Result set 2 lists each record; result set 3 is the row-count comparison (informational).

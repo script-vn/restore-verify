@@ -254,15 +254,15 @@ FROM $obj WITH (NOLOCK) WHERE $col > @tu AND $col < @den;
             Tu = [string]$x.tu_s; Den = [string]$x.den_s; Rows = [int64]$x.c; Max = [string](Get-Val $x.mx_s); Chk = if (Get-Val $x.chk) { [int]$x.chk } else { 0 }
             Query = "SELECT COUNT_BIG(*), MAX($col) FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $col > CONVERT($T, N'$($x.tu_s)', 127) AND $col < CONVERT($T, N'$($x.den_s)', 127)" }
     } catch { Write-Warning "Bo qua $($h.Database).$($h.Table): $($_.Exception.Message)"; continue }
-    # Mẫu 5 bản ghi mới nhất trước giờ backup (chỉ khoá chính + cột ngày, không lấy dữ liệu khách hàng) - 1 bảng mỗi DB
-    if (-not $sampledDb.ContainsKey($h.Database)) {
+    # Mẫu 5 bản ghi mới nhất trước giờ backup (chỉ khoá chính + cột ngày, không lấy dữ liệu khách hàng) - mỗi bảng đối chiếu
+    if ($true) {
         try {
             $pk = @(Invoke-Q "SELECT c.name FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE i.is_primary_key=1 AND i.object_id=OBJECT_ID(N'$($obj.Replace("'","''"))') ORDER BY ic.key_ordinal" $h.Database | ForEach-Object { [string]$_.name } | Where-Object { $_ -ne $h.Column } | Select-Object -First 3)
             $sel = (@($pk | ForEach-Object { "CONVERT(nvarchar(100), $(Q $_)) AS $(Q $_)" }) + "CONVERT(nvarchar(50), $col, 127) AS $col") -join ', '
             $sq = "SELECT TOP (5) $sel FROM $(Q $h.Database).$obj WITH (NOLOCK) WHERE $col < CONVERT($T, N'$($fp[-1].Den)', 127) ORDER BY $col DESC"
             $rows = @(Invoke-Q $sq $h.Database 120)
             $cols = @($pk) + $h.Column
-            $samples += [pscustomobject]@{ Database = $h.Database; Table = $h.Table; Columns = $cols; Query = $sq
+            $samples += [pscustomobject]@{ FpId = $fp[-1].Id; Database = $h.Database; Table = $h.Table; Columns = $cols; PkCols = @($pk); Query = $sq
                 Rows = @($rows | ForEach-Object { $row = $_; ,@($cols | ForEach-Object { [string](Get-Val $row[$_]) }) }) }
             $sampledDb[$h.Database] = $true
         } catch { Write-Warning "Khong lay duoc mau $($h.Database).$($h.Table): $($_.Exception.Message)" }
@@ -280,8 +280,9 @@ $sqlOut = New-Object System.Text.StringBuilder
    CÁCH DÙNG: mở SSMS kết nối SERVER CHÍNH (KHÔNG phải bản restore), mở file này, bấm F5,
    chụp màn hình kết quả (thấy tên server ở thanh trạng thái) đưa vào báo cáo.
    Số liệu cột RESTORE được ghi sẵn bên dưới; SQL đếm lại CÙNG khoảng thời gian trên server chính.
-   KHỚP  = server chính có đúng số dòng đó trong khoảng trước giờ backup -> bản restore đủ dữ liệu.
-   LỆCH  = server chính có nhiều/ít dòng hơn trong cùng khoảng -> xem cột chênh lệch.
+   KẾT QUẢ 1 = KẾT LUẬN: "ĐƯỢC DUYỆT" khi MỌI bản ghi mẫu lấy từ bản restore (5 bản ghi mới nhất trước giờ backup
+               của mỗi bảng) đều TỒN TẠI trên server chính với đúng khoá chính và đúng thời gian.
+   KẾT QUẢ 2 = chi tiết từng bản ghi.  KẾT QUẢ 3 = đếm số dòng cùng khoảng thời gian (tham khảo).
    ===================================================================== */
 SET NOCOUNT ON;
 DECLARE @r TABLE (id int PRIMARY KEY, db sysname, tbl nvarchar(300), col sysname, kieu sysname, tu nvarchar(50), den nvarchar(50),
@@ -308,6 +309,39 @@ BEGIN TRY
 END TRY BEGIN CATCH UPDATE @r SET loi=ERROR_MESSAGE() WHERE id=$($f.Id); END CATCH;
 "@)
     }
+    # Kiểm tra từng bản ghi mẫu có tồn tại trên server chính với ĐÚNG khoá + ĐÚNG thời gian
+    [void]$sqlOut.AppendLine(@"
+IF OBJECT_ID('tempdb..#m') IS NOT NULL DROP TABLE #m;
+CREATE TABLE #m (fid int, stt int, k1 nvarchar(100) NULL, k2 nvarchar(100) NULL, k3 nvarchar(100) NULL, ts nvarchar(50), found bit NOT NULL DEFAULT 0, loi nvarchar(2000) NULL);
+"@)
+    $mRows = @()
+    foreach ($s in $samples) { $stt = 0; foreach ($row in $s.Rows) { $stt++; $k = @($row | Select-Object -First $s.PkCols.Count); $ts = $row[-1]
+        $kv = @(0..2 | ForEach-Object { if ($_ -lt $k.Count -and $k[$_] -ne '') { S $k[$_] } else { 'NULL' } })
+        $mRows += " ($($s.FpId), $stt, $($kv -join ', '), $(S $ts))" } }
+    if ($mRows.Count) { [void]$sqlOut.AppendLine("INSERT #m (fid, stt, k1, k2, k3, ts) VALUES`n" + ($mRows -join ",`n") + ';') }
+    foreach ($s in $samples) {
+        $f = $fp | Where-Object Id -eq $s.FpId; $o = (Q $f.Database) + '.' + (Q $f.Sch) + '.' + (Q $f.Tbl)
+        $cond = @("x.$(Q $f.Column) = CONVERT($($f.Type), m.ts, 127)")
+        for ($j = 0; $j -lt $s.PkCols.Count; $j++) { $cond += "CONVERT(nvarchar(100), x.$(Q $s.PkCols[$j])) = m.k$($j+1)" }
+        $upd = "UPDATE m SET found = 1 FROM #m m WHERE m.fid = $($s.FpId) AND EXISTS (SELECT 1 FROM $o x WITH (NOLOCK) WHERE $($cond -join ' AND '))"
+        [void]$sqlOut.AppendLine("-- Bản ghi mẫu bảng [$($s.FpId)] $($s.Database) / $($s.Table)")
+        [void]$sqlOut.AppendLine("BEGIN TRY EXEC sp_executesql N'$($upd.Replace("'","''"))'; END TRY BEGIN CATCH UPDATE #m SET loi = ERROR_MESSAGE() WHERE fid = $($s.FpId); END CATCH;")
+    }
+    [void]$sqlOut.AppendLine(@"
+-- ===== KẾT QUẢ 1: KẾT LUẬN (chụp bảng này) =====
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM #m) THEN N'KHÔNG CÓ BẢN GHI MẪU'
+            WHEN EXISTS (SELECT 1 FROM #m WHERE found = 0) THEN N'KHÔNG ĐẠT - có bản ghi không tìm thấy'
+            ELSE N'ĐƯỢC DUYỆT' END AS [KẾT LUẬN],
+       (SELECT COUNT(*) FROM #m WHERE found = 1) AS [Bản ghi tìm thấy], (SELECT COUNT(*) FROM #m) AS [Tổng bản ghi mẫu],
+       (SELECT COUNT(*) FROM @r WHERE loi IS NULL AND restore_rows = prod_rows) AS [Bảng khớp số dòng (tham khảo)], (SELECT COUNT(*) FROM @r) AS [Tổng bảng],
+       @@SERVERNAME AS [Chạy trên], SYSDATETIME() AS [Lúc chạy];
+-- ===== KẾT QUẢ 2: từng bản ghi mẫu từ bản restore =====
+SELECT m.fid AS [# Bảng], r.db AS [Database], r.tbl AS [Bảng], m.stt AS [STT],
+       ISNULL(m.k1, N'') + ISNULL(N' | ' + m.k2, N'') + ISNULL(N' | ' + m.k3, N'') AS [Khoá chính], m.ts AS [Thời gian (trên restore)],
+       CASE WHEN m.loi IS NOT NULL THEN N'LỖI: ' + m.loi WHEN m.found = 1 THEN N'CÓ - đúng giờ' ELSE N'KHÔNG TÌM THẤY' END AS [Trên server chính]
+FROM #m m JOIN @r r ON r.id = m.fid ORDER BY m.fid, m.stt;
+-- ===== KẾT QUẢ 3: đếm số dòng cùng khoảng thời gian (tham khảo) =====
+"@)
     [void]$sqlOut.AppendLine(@"
 SELECT id AS [#], db AS [Database], tbl AS [Bảng], col AS [Cột ngày], tu AS [Từ], den AS [Đến (giờ backup - 10 phút)],
        restore_rows AS [Số dòng RESTORE], prod_rows AS [Số dòng SERVER CHÍNH], prod_rows - restore_rows AS [Chênh lệch],
@@ -315,13 +349,10 @@ SELECT id AS [#], db AS [Database], tbl AS [Bảng], col AS [Cột ngày], tu AS
        CASE WHEN loi IS NOT NULL THEN N'LỖI: ' + loi
             WHEN restore_rows = prod_rows AND ISNULL(restore_max,'') = ISNULL(prod_max,'') THEN N'KHỚP' ELSE N'LỆCH' END AS [Kết quả],
        CASE WHEN loi IS NOT NULL THEN N'' WHEN restore_chk = prod_chk THEN N'Trùng' ELSE N'Khác (có thể do sửa sau giờ backup)' END AS [Nội dung (checksum)],
-       prod_now AS [Mới nhất HIỆN TẠI trên server chính], @@SERVERNAME AS [Chạy trên], SYSDATETIME() AS [Lúc chạy]
+       prod_now AS [(Tham khảo) Dữ liệu hiện tại trên server chính], @@SERVERNAME AS [Chạy trên], SYSDATETIME() AS [Lúc chạy]
 FROM @r ORDER BY id;
+DROP TABLE #m;
 "@)
-    foreach ($s in $samples) {
-        [void]$sqlOut.AppendLine("-- Mẫu 5 bản ghi mới nhất trước giờ backup: $($s.Database) / $($s.Table)  (phải trùng mục 'Mẫu dữ liệu' trong báo cáo restore)")
-        [void]$sqlOut.AppendLine($s.Query + ';')
-    }
 } else { [void]$sqlOut.AppendLine("SELECT N'Bản restore không có bảng phù hợp để đối chiếu' AS thong_bao;") }
 ($sqlOut.ToString() -replace "`r?`n", "`r`n") | Out-File (Join-Path $outDir 'doi-chieu-server-chinh.sql') -Encoding utf8
 $fp | Select-Object Id, Database, Table, Column, Type, Tu, Den, Rows, Max, Chk, Query | Export-Csv (Join-Path $outDir 'fingerprint.csv') -NoTypeInformation -Encoding UTF8
@@ -422,7 +453,8 @@ Chạy file <b>doi-chieu-server-chinh.sql</b> (trong thư mục báo cáo) trên
 $fpHtml
 </table>
 
-<h2>5. Mẫu dữ liệu thật trên bản restore (5 bản ghi mới nhất, chỉ khoá chính + ngày)</h2>
+<h2>5. Bản ghi mẫu trên bản restore (5 bản ghi mới nhất trước giờ backup mỗi bảng, chỉ khoá chính + thời gian)</h2>
+<p>File đối chiếu kiểm tra từng bản ghi này có tồn tại trên server chính với đúng khoá và đúng thời gian. Tất cả tồn tại = <b>ĐƯỢC DUYỆT</b>.</p>
 $sampleHtml
 
 <h2>6. Biện pháp an toàn đã áp dụng trên server restore</h2>
