@@ -34,8 +34,13 @@ Read-only on data (`SELECT ... WITH (NOLOCK)`). Only service start modes are cha
 2. Collect all `RestoreCheck_*` folders into one directory, then run:
 
 ```powershell
-irm https://raw.githubusercontent.com/script-vn/restore-verify/main/Merge-RestoreReports.ps1 -OutFile .\merge.ps1
-powershell -ExecutionPolicy Bypass -File .\merge.ps1 -Path "D:\RestoreReports\2026-12"
+irm https://raw.githubusercontent.com/script-vn/restore-verify/main/merge.ps1 | iex
+```
+It asks for the folder (Enter = Desktop). Or with a fixed folder:
+
+```powershell
+irm https://raw.githubusercontent.com/script-vn/restore-verify/main/Merge-RestoreReports.ps1 -OutFile .\Merge-RestoreReports.ps1
+powershell -ExecutionPolicy Bypass -File .\Merge-RestoreReports.ps1 -Path "D:\RestoreReports\2026-12"
 ```
 
 Creates `report-final.html` per server (restore report + screenshot appendix), and `TONG-HOP.html` / `TONG-HOP.csv`
