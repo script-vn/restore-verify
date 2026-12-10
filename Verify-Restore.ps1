@@ -55,7 +55,11 @@ if (-not $PSBoundParameters.ContainsKey('ExpectedBackupTime')) {
         $ans = Read-Host 'Gio cua ban backup dang restore (vd 2026-12-08 05:00) - Enter de bo qua'
         if (-not $ans) { break }
         $tmp = [datetime]::MinValue
-        if ([datetime]::TryParse($ans, $inv, [Globalization.DateTimeStyles]::None, [ref]$tmp)) { $ExpectedBackupTime = $tmp; break }
+        if ([datetime]::TryParse($ans, $inv, [Globalization.DateTimeStyles]::None, [ref]$tmp)) {
+            $age = ((Get-Date) - $tmp).TotalDays
+            if (($age -lt 0 -or $age -gt 120) -and (Read-Host ("Gio {0} cach hien tai {1:N0} ngay - dung khong? (y/N)" -f $tmp.ToString('yyyy-MM-dd HH:mm'), $age)) -notmatch '^(y|c)') { continue }
+            $ExpectedBackupTime = $tmp; break
+        }
         Write-Host 'Sai dinh dang, nhap lai theo kieu yyyy-MM-dd HH:mm' -ForegroundColor Yellow
     }
 }
@@ -118,9 +122,12 @@ function Get-RestoreBoot($Expected, [datetime]$LastBoot) {
     $boots = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 12 } -ErrorAction SilentlyContinue | Sort-Object TimeCreated)
     $unclean = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 6008 } -ErrorAction SilentlyContinue | ForEach-Object TimeCreated)
     $first = $null; $how = ''
+    $isUnclean = { param($b) [bool]($unclean | Where-Object { $_ -ge $b -and $_ -le $b.AddMinutes(10) }) }
     if ($null -ne $Expected) {
-        $first = $boots | Where-Object { $_.TimeCreated -gt ([datetime]$Expected).AddHours(-1) } | Select-Object -First 1
-        $how = 'lần khởi động đầu tiên sau giờ backup khai báo'
+        $cand = @($boots | Where-Object { $_.TimeCreated -gt ([datetime]$Expected).AddHours(-1) })
+        $first = $cand | Where-Object { & $isUnclean $_.TimeCreated } | Select-Object -First 1
+        $how = 'lần khởi động đầu tiên sau giờ backup khai báo có "tắt máy bất thường" (6008)'
+        if (-not $first) { $first = $cand | Select-Object -First 1; $how = 'lần khởi động đầu tiên sau giờ backup khai báo' }
     }
     if (-not $first) {
         # bản backup được chụp khi máy đang chạy -> lần khởi động đầu của bản restore có event 6008 (tắt máy bất thường)

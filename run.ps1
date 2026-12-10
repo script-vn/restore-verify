@@ -61,7 +61,11 @@ while ($true) {
     $ans = Read-Host 'Gio cua ban backup dang restore (xem restore point tren portal, vd 2026-12-08 05:00) - Enter de bo qua'
     if (-not $ans) { break }
     $tmp = [datetime]::MinValue
-    if ([datetime]::TryParse($ans, $inv, [Globalization.DateTimeStyles]::None, [ref]$tmp)) { $bt = $tmp; break }
+    if ([datetime]::TryParse($ans, $inv, [Globalization.DateTimeStyles]::None, [ref]$tmp)) {
+        $age = ((Get-Date) - $tmp).TotalDays
+        if (($age -lt 0 -or $age -gt 120) -and (Read-Host ("Gio {0} cach hien tai {1:N0} ngay - dung khong? (y/N)" -f $tmp.ToString('yyyy-MM-dd HH:mm'), $age)) -notmatch '^(y|c)') { continue }
+        $bt = $tmp; break
+    }
     Write-Host 'Sai dinh dang, nhap lai theo kieu yyyy-MM-dd HH:mm' -ForegroundColor Yellow
 }
 $p = @{ Confirmed = $true; ExpectedBackupTime = $bt }
