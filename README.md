@@ -39,11 +39,11 @@ Read-only on data (`SELECT ... WITH (NOLOCK)`). Only service start modes are cha
 5. Run that file on the **production** server: `powershell -ExecutionPolicy Bypass -File .\doi-chieu-server-chinh.ps1`.
    It hashes the same number of bytes of each file on production (log files that grew after the backup still match).
    APPROVED = at least 3 files match and no file differs. It refuses to run on the restored copy itself (registry marker).
-   Screenshot the result page and put it in the `RestoreCheck_*` folder.
+   Copy the generated `ket-qua-doi-chieu_*.html` into the `RestoreCheck_*` folder - the merge embeds it (no screenshot needed).
 
 ## Final report (with production screenshots)
 
-1. Put the screenshots of the production comparison result (`.png`/`.jpg`) into each server's `RestoreCheck_*` folder.
+1. Put the production comparison result into each server's `RestoreCheck_*` folder: `ket-qua-doi-chieu_*.html` (file check) or screenshots `.png`/`.jpg` (SQL / SSMS).
 2. Collect all `RestoreCheck_*` folders into one directory, then run:
 
 ```powershell

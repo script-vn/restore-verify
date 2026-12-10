@@ -265,7 +265,7 @@ $rows
 "Đã sửa sau backup" = file bị ghi đè sau giờ backup nên không dùng làm bằng chứng. ĐƯỢC DUYỆT = ít nhất $need file khớp và không file nào khác nội dung.</small></p>
 </body></html>
 "@ | Out-File $out -Encoding utf8
-Write-Host "Da luu: $out  (chup man hinh trang nay dua vao bao cao)" -ForegroundColor Green
+Write-Host "Da luu: $out  (chep file nay ve thu muc RestoreCheck_* cua server - lenh gop tu dua vao bao cao, khong can chup man hinh)" -ForegroundColor Green
 Start-Process $out
 '@
 $prodPs = $prodTpl.Replace('__HOST__', (SQ $env:COMPUTERNAME)).Replace('__CUT__', (Format-Dt $cut)).Replace('__MARKER__', $marker).Replace('__ITEMS__', $itemsTxt).Replace('__HASHFN__', $hashFn)
@@ -357,7 +357,7 @@ $folderHtml
 Chép file <b>doi-chieu-server-chinh.ps1</b> (trong thư mục báo cáo) sang <b>SERVER CHÍNH</b>, chạy
 <code>powershell -ExecutionPolicy Bypass -File .\doi-chieu-server-chinh.ps1</code>. Script kiểm tra từng file có tồn tại trên server chính
 với cùng nội dung (SHA256 của đúng số byte trong bản restore). Ít nhất 3 file khớp và không file nào khác nội dung = <b>ĐƯỢC DUYỆT</b>.
-Chụp trang kết quả đưa vào báo cáo.</p>
+Chép file <b>ket-qua-doi-chieu_*.html</b> mà script tạo ra về lại thư mục báo cáo này, lệnh gộp sẽ tự đưa vào báo cáo (không cần chụp màn hình).</p>
 <table><tr><th>#</th><th>File</th><th>Sửa lúc</th><th>Dung lượng</th><th>SHA256</th><th>Server chính</th></tr>
 $sampleHtml
 </table>
