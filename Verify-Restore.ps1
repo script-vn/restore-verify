@@ -17,7 +17,7 @@
    -NoSafety            KHÔNG tắt SQL Agent/Veeam/cloudbase-init (mặc định là CÓ tắt).
 
  Script CHỈ ĐỌC dữ liệu. Việc duy nhất nó thay đổi: Stop + Disable các service
- có thể đụng hệ thống thật (SQL Agent, Veeam, cloudbase-init, windows_exporter)
+ có thể đụng hệ thống thật (SQL Agent, Veeam, cloudbase-init, windows_exporter, Zabbix)
  và tạm dừng Database Mail. KHÔNG đụng UltraViewer.
  Kết quả: thư mục RestoreCheck_<MÁY>_<giờ> trên Desktop (report.html, *.csv, log.txt)
 =====================================================================
@@ -100,7 +100,7 @@ function Get-LocalExpr([string]$T, [datetime]$dt) {
 $safety = @()
 if (-not $NoSafety) {
     Write-Host '== [1] Tat service co the anh huong he thong that' -ForegroundColor Cyan
-    $names = 'SQLSERVERAGENT', 'SQLAgent$*', 'Veeam*', 'cloudbase-init', 'windows_exporter'
+    $names = 'SQLSERVERAGENT', 'SQLAgent$*', 'Veeam*', 'cloudbase-init', 'windows_exporter', 'Zabbix*'
     foreach ($svc in @(Get-Service -Name $names -ErrorAction SilentlyContinue)) {
         $before = "$($svc.Status) / $($svc.StartType)"
         try { Stop-Service $svc.Name -Force -ErrorAction Stop } catch { Write-Warning "Khong stop duoc $($svc.Name): $_" }

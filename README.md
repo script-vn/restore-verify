@@ -18,7 +18,7 @@ The script asks for the backup time and SQL login if Windows auth is not sysadmi
 
 ## What it does
 
-1. **Safety**: stops + disables SQL Agent, Veeam services, cloudbase-init, windows_exporter, Database Mail
+1. **Safety**: stops + disables SQL Agent, Veeam services, cloudbase-init, windows_exporter, Zabbix agent, Database Mail
    (so the restored copy cannot run jobs/backups/mail against production). Remote-access tools are not touched.
 2. **Evidence**: server info, snapshot point (last Windows event before restore boot), per-database state,
    size, backup history (msdb), latest datetime values found in user tables.
@@ -27,6 +27,19 @@ The script asks for the backup time and SQL login if Windows auth is not sysadmi
 5. **Output**: `Desktop\RestoreCheck_<COMPUTER>_<time>\` -> `report.html`, `summary.csv`, `databases.csv`, `latest-data.csv`, `log.txt`.
 
 Read-only on data (`SELECT ... WITH (NOLOCK)`). Only service start modes are changed.
+
+## Servers without SQL Server (app / portal / file servers)
+
+`run.ps1` detects that no SQL Server service exists and runs `Verify-Files.ps1` instead:
+
+1. Same safety step (Veeam, cloudbase-init, Zabbix, windows_exporter).
+2. Finds application folders from the paths of non-system services (and IIS sites), scans them.
+3. Evidence: newest files that existed before the restore booted (top 15 folders), application services and their state.
+4. Picks the newest sample files (max 2 per folder) and stores their SHA256 in `doi-chieu-server-chinh.ps1`.
+5. Run that file on the **production** server: `powershell -ExecutionPolicy Bypass -File .\doi-chieu-server-chinh.ps1`.
+   It hashes the same number of bytes of each file on production (log files that grew after the backup still match).
+   APPROVED = at least 3 files match and no file differs. It refuses to run on the restored copy itself (registry marker).
+   Screenshot the result page and put it in the `RestoreCheck_*` folder.
 
 ## Final report (with production screenshots)
 

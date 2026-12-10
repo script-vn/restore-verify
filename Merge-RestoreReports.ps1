@@ -31,8 +31,8 @@ $rows = @(Get-ChildItem $Path -Recurse -Filter summary.csv | ForEach-Object {
     if (Test-Path $rep) {
         $html = [IO.File]::ReadAllText($rep, [Text.Encoding]::UTF8)
         $appx = if ($imgs.Count) { $imgs -join "`n" } else { "<p style='color:#cf222e;font-weight:700'>CHƯA CÓ ảnh chụp kết quả đối chiếu trên server chính.</p>" }
-        $appx = "<style>$imgCss</style><h2 style='page-break-before:always'>7. Phụ lục: kết quả chạy doi-chieu-server-chinh.sql trên SERVER CHÍNH</h2>" +
-                "<p>KẾT QUẢ 1 = kết luận (ĐƯỢC DUYỆT khi mọi bản ghi mẫu của bản restore tồn tại trên server chính với đúng khoá và đúng thời gian). KẾT QUẢ 2 = chi tiết từng bản ghi.</p>" + $appx
+        $appx = "<style>$imgCss</style><h2 style='page-break-before:always'>7. Phụ lục: kết quả chạy doi-chieu-server-chinh (.sql / .ps1) trên SERVER CHÍNH</h2>" +
+                "<p>ĐƯỢC DUYỆT khi bản ghi / file mẫu của bản restore tồn tại trên server chính với đúng khoá, đúng thời gian (SQL) hoặc đúng nội dung SHA256 (file).</p>" + $appx
         $html = $html -replace '</body>', ($appx + '</body>')
         [IO.File]::WriteAllText((Join-Path $dir.FullName 'report-final.html'), $html, (New-Object Text.UTF8Encoding $true))
     }
