@@ -110,14 +110,35 @@ if (-not $NoSafety) {
     }
 }
 
+# Lần khởi động ĐẦU TIÊN của bản restore (bỏ qua các lần khởi động lại trong lúc kiểm tra).
+# Event log của bản restore = lịch sử server gốc tới giờ backup + các phiên chạy của bản restore.
+function Get-RestoreBoot($Expected, [datetime]$LastBoot) {
+    $boots = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 12 } -ErrorAction SilentlyContinue | Sort-Object TimeCreated)
+    $unclean = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 6008 } -ErrorAction SilentlyContinue | ForEach-Object TimeCreated)
+    $first = $null; $how = ''
+    if ($null -ne $Expected) {
+        $first = $boots | Where-Object { $_.TimeCreated -gt ([datetime]$Expected).AddHours(-1) } | Select-Object -First 1
+        $how = 'lần khởi động đầu tiên sau giờ backup khai báo'
+    }
+    if (-not $first) {
+        # bản backup được chụp khi máy đang chạy -> lần khởi động đầu của bản restore có event 6008 (tắt máy bất thường)
+        $first = $boots | Where-Object { $b = $_.TimeCreated; $unclean | Where-Object { $_ -ge $b -and $_ -le $b.AddMinutes(10) } } | Select-Object -Last 1
+        $how = 'lần khởi động sau "tắt máy bất thường" (event 6008) gần nhất'
+    }
+    if ($first) { $bt = $first.TimeCreated } else { $bt = $LastBoot; $how = 'lần khởi động hiện tại (không xác định được lần đầu)' }
+    $prev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; EndTime = $bt.AddSeconds(-30) } -MaxEvents 1 -ErrorAction SilentlyContinue
+    [pscustomobject]@{ Boot = $bt; Snap = $(if ($prev) { $prev.TimeCreated } else { $null }); How = $how
+                       LaterBoots = @($boots | Where-Object { $_.TimeCreated -gt $bt.AddMinutes(1) }).Count }
+}
+
 # ---------------- 2. Thông tin server ----------------
 Write-Host '== [2] Thong tin server' -ForegroundColor Cyan
 $os   = Get-CimInstance Win32_OperatingSystem
 $boot = $os.LastBootUpTime
 $ips  = (@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress) -join ', '
 # Sự kiện cuối cùng của Windows TRƯỚC lần khởi động sau restore = thời điểm server gốc bị chụp backup
-$lastEvt = Get-WinEvent -FilterHashtable @{ LogName = 'System'; EndTime = $boot.AddMinutes(-1) } -MaxEvents 1 -ErrorAction SilentlyContinue
-$snapTime = if ($lastEvt) { $lastEvt.TimeCreated } else { $null }
+$rb = Get-RestoreBoot $ExpectedBackupTime $boot
+$restoreBoot = $rb.Boot; $snapTime = $rb.Snap
 
 $infoSql = @"
 SELECT @@SERVERNAME AS server_name,
@@ -136,7 +157,8 @@ if (-not $SqlLogin -and ($null -eq $sqlInfo -or $sqlInfo.is_sysadmin -ne 1)) {
     }
 }
 if ($null -eq $sqlInfo) { Stop-Transcript | Out-Null; throw 'Khong ket noi duoc SQL Server - kiem tra service MSSQL va tai khoan.' }
-$limit = ([datetime]$sqlInfo.start_time).ToString('yyyy-MM-ddTHH:mm:ss')   # bỏ qua dữ liệu "tương lai"
+$sqlStart = [datetime]$sqlInfo.start_time
+$limit = $(if ($restoreBoot -lt $sqlStart) { $restoreBoot } else { $sqlStart }).ToString('yyyy-MM-ddTHH:mm:ss')   # bỏ qua dữ liệu "tương lai"
 
 if (-not $NoSafety) { try { [void](Invoke-Q 'EXEC msdb.dbo.sysmail_stop_sp;'); $safety += [pscustomobject]@{ Service = 'Database Mail'; Truoc = ''; Sau = 'Stopped' } } catch {} }
 
@@ -372,12 +394,17 @@ elseif ($null -ne $ExpectedBackupTime) {
     if ($overall.Latest -ge $minOk) { $verdict = 'ĐẠT' }
     else { $verdict = 'KHÔNG ĐẠT'; $reasons += "Dữ liệu mới nhất ($(Format-Dt $overall.Latest)) cũ hơn mốc cho phép ($(Format-Dt $minOk))" }
 } else { $verdict = 'CẦN ĐỐI CHIẾU'; $reasons += 'Chưa nhập giờ backup, cần đối chiếu tay với giờ của bản backup' }
+if ($null -ne $ExpectedBackupTime -and $snapTime -and $snapTime -gt $ExpectedBackupTime.AddHours(2)) {
+    if ($verdict -eq 'ĐẠT') { $verdict = 'CẦN ĐỐI CHIẾU' }
+    $reasons += "Thời điểm chụp ($(Format-Dt $snapTime)) mới hơn giờ backup khai báo ($(Format-Dt $ExpectedBackupTime)) - kiểm tra lại giờ của bản backup"
+}
+if ($null -ne $ExpectedBackupTime -and $overall -and $overall.Latest -gt $ExpectedBackupTime.AddHours(2)) { $reasons += "Ghi chú: có dữ liệu ($(Format-Dt $overall.Latest)) mới hơn giờ backup khai báo - giờ khai báo có thể chưa đúng, hoặc đó là cột ngày tương lai" }
 $color = @{ 'ĐẠT' = '#1a7f37'; 'KHÔNG ĐẠT' = '#cf222e'; 'CẦN ĐỐI CHIẾU' = '#9a6700' }[$verdict]
 
 # ---------------- 5. Xuất báo cáo ----------------
 $summary = [pscustomobject]@{
     Server = $env:COMPUTERNAME; SqlServerName = [string]$sqlInfo.server_name; IP = $ips
-    CheckedAt = Format-Dt $checkedAt; RestoreBoot = Format-Dt $boot; SnapshotPoint = Format-Dt $snapTime
+    CheckedAt = Format-Dt $checkedAt; RestoreBoot = Format-Dt $restoreBoot; SnapshotPoint = Format-Dt $snapTime
     ExpectedBackup = Format-Dt $ExpectedBackupTime; LatestData = Format-Dt $overall.Latest; LatestSource = if ($overall) { "$($overall.Database): $($overall.LatestSource)" } else { '' }
     Databases = $dbResults.Count; Verdict = $verdict; Reasons = $reasons -join ' | '; CheckedBy = "$env:USERDOMAIN\$env:USERNAME"
 }
@@ -416,7 +443,8 @@ td.blank{min-width:90px} p.q{font-family:Consolas,monospace;font-size:11px;color
 </style></head><body>
 <h1>BIÊN BẢN KIỂM TRA KHÔI PHỤC BACKUP SERVER</h1>
 <div>Ngày kiểm tra: <b>$(Enc $checkedAt)</b> &nbsp;|&nbsp; Người kiểm tra: <b>$(Enc $summary.CheckedBy)</b></div>
-<p><span class="verdict">KẾT LUẬN: $verdict</span></p>
+<p><span class="verdict">KẾT LUẬN SƠ BỘ (trên bản restore): $verdict</span></p>
+<p><b>Kết luận cuối cùng = kết quả chạy file đối chiếu trên SERVER CHÍNH (mục 4 + phụ lục ảnh).</b></p>
 <p>$((($reasons | ForEach-Object { Enc $_ }) -join '<br>'))</p>
 
 <h2>1. Thông tin server restore</h2>
@@ -426,7 +454,7 @@ td.blank{min-width:90px} p.q{font-family:Consolas,monospace;font-size:11px;color
 <tr><td>IP</td><td>$(Enc $ips)</td></tr>
 <tr><td>Hệ điều hành</td><td>$(Enc $os.Caption)</td></tr>
 <tr><td>SQL Server</td><td>$(Enc $sqlInfo.ver) - $(Enc $sqlInfo.edition)</td></tr>
-<tr><td>Giờ khởi động sau restore</td><td>$(Enc $boot)</td></tr>
+<tr><td>Khởi động lần đầu sau restore</td><td>$(Enc $restoreBoot) <small>($(Enc $rb.How); sau đó khởi động lại $($rb.LaterBoots) lần, lần gần nhất $(Enc $boot))</small></td></tr>
 <tr><td>Thời điểm chụp backup (sự kiện Windows cuối cùng trước restore)</td><td><b>$(Enc $snapTime)</b></td></tr>
 <tr><td>Giờ của bản backup (khai báo)</td><td>$(Enc $ExpectedBackupTime)</td></tr>
 <tr><td>Dữ liệu mới nhất tìm thấy</td><td><b>$(Enc $overall.Latest)</b> &nbsp; ($(Enc $summary.LatestSource))</td></tr>
@@ -461,7 +489,7 @@ $sampleHtml
 <table><tr><th>Service</th><th>Trước</th><th>Sau</th></tr>
 $safeHtml
 </table>
-<p><small>Bỏ qua dữ liệu có ngày lớn hơn giờ SQL khởi động sau restore ($limit) để tránh cột ngày "tương lai" (hạn dùng, lịch hẹn...).
+<p><small>Bỏ qua dữ liệu có ngày lớn hơn lúc bản restore khởi động lần đầu / SQL khởi động ($limit) để tránh cột ngày "tương lai" (hạn dùng, lịch hẹn...).
 Script chỉ đọc dữ liệu (SELECT ... WITH NOLOCK), không sửa database.</small></p>
 
 <div class="sign"><div>Người kiểm tra<br><br><br><br>.............................</div><div>Người phê duyệt<br><br><br><br>.............................</div></div>
@@ -472,7 +500,7 @@ $html | Out-File $reportPath -Encoding utf8
 Stop-Transcript | Out-Null
 
 Write-Host ''
-Write-Host "KET LUAN: $verdict   | Du lieu moi nhat: $(Format-Dt $overall.Latest)   | Snapshot: $(Format-Dt $snapTime)" -ForegroundColor Yellow
+Write-Host "KET LUAN SO BO (tren ban restore): $verdict - CHUA doi chieu server chinh   | Du lieu moi nhat: $(Format-Dt $overall.Latest)   | Snapshot: $(Format-Dt $snapTime)" -ForegroundColor Yellow
 Write-Host "Bao cao: $reportPath" -ForegroundColor Green
 Write-Host "Buoc tiep: mo file doi-chieu-server-chinh.sql trong SSMS ket noi SERVER CHINH, F5, chup man hinh ket qua." -ForegroundColor Green
 Start-Process $reportPath

@@ -94,19 +94,40 @@ if (-not $NoSafety) {
 $marker = [guid]::NewGuid().ToString()
 try { New-Item 'HKLM:\SOFTWARE\RestoreVerify' -Force | Out-Null; Set-ItemProperty 'HKLM:\SOFTWARE\RestoreVerify' -Name Marker -Value $marker } catch { Write-Warning "Khong ghi duoc khoa danh dau: $_" }
 
+# Lần khởi động ĐẦU TIÊN của bản restore (bỏ qua các lần khởi động lại trong lúc kiểm tra).
+# Event log của bản restore = lịch sử server gốc tới giờ backup + các phiên chạy của bản restore.
+function Get-RestoreBoot($Expected, [datetime]$LastBoot) {
+    $boots = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 12 } -ErrorAction SilentlyContinue | Sort-Object TimeCreated)
+    $unclean = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 6008 } -ErrorAction SilentlyContinue | ForEach-Object TimeCreated)
+    $first = $null; $how = ''
+    if ($null -ne $Expected) {
+        $first = $boots | Where-Object { $_.TimeCreated -gt ([datetime]$Expected).AddHours(-1) } | Select-Object -First 1
+        $how = 'lần khởi động đầu tiên sau giờ backup khai báo'
+    }
+    if (-not $first) {
+        # bản backup được chụp khi máy đang chạy -> lần khởi động đầu của bản restore có event 6008 (tắt máy bất thường)
+        $first = $boots | Where-Object { $b = $_.TimeCreated; $unclean | Where-Object { $_ -ge $b -and $_ -le $b.AddMinutes(10) } } | Select-Object -Last 1
+        $how = 'lần khởi động sau "tắt máy bất thường" (event 6008) gần nhất'
+    }
+    if ($first) { $bt = $first.TimeCreated } else { $bt = $LastBoot; $how = 'lần khởi động hiện tại (không xác định được lần đầu)' }
+    $prev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; EndTime = $bt.AddSeconds(-30) } -MaxEvents 1 -ErrorAction SilentlyContinue
+    [pscustomobject]@{ Boot = $bt; Snap = $(if ($prev) { $prev.TimeCreated } else { $null }); How = $how
+                       LaterBoots = @($boots | Where-Object { $_.TimeCreated -gt $bt.AddMinutes(1) }).Count }
+}
+
 # ---------------- 2. Thông tin server ----------------
 Write-Host '== [2] Thong tin server' -ForegroundColor Cyan
 $os   = Get-CimInstance Win32_OperatingSystem
 $boot = $os.LastBootUpTime
 $ips  = (@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress) -join ', '
-$lastEvt = Get-WinEvent -FilterHashtable @{ LogName = 'System'; EndTime = $boot.AddMinutes(-1) } -MaxEvents 1 -ErrorAction SilentlyContinue
-$snapTime = if ($lastEvt) { $lastEvt.TimeCreated } else { $null }
-$cut = $boot.AddMinutes(-1)   # file sửa trước lúc bản restore khởi động = file có trong bản backup
+$rb = Get-RestoreBoot $ExpectedBackupTime $boot
+$restoreBoot = $rb.Boot; $snapTime = $rb.Snap
+$cut = $restoreBoot.AddMinutes(-1)   # file sửa trước lần khởi động ĐẦU TIÊN của bản restore = file có trong bản backup
 
 # ---------------- 3. Ứng dụng & thư mục dữ liệu ----------------
 Write-Host '== [3] Tim ung dung va thu muc du lieu' -ForegroundColor Cyan
 $sysRx   = '^[a-z]:\\(windows|programdata)\\'
-$infraRx = 'veeam|zabbix|teamviewer|ultraviewer|virtio|qemu|spice agent|\\microsoft|windows defender|cloudbase|windows_exporter|vmware|google|mozilla'
+$infraRx = 'veeam|zabbix|teamviewer|ultraviewer|virtio|qemu|spice agent|\\microsoft|\\windows (media player|mail|photo viewer|nt|defender|portable devices|sidebar)\\|\\common files\\|\\internet explorer\\|\\windowsapps\\|\\dotnet\\|windows defender|cloudbase|windows_exporter|vmware|google|mozilla'
 $apps = @(Get-CimInstance Win32_Service | ForEach-Object {
     $exe = if ($_.PathName -match '^\s*"?([a-zA-Z]:\\[^"]*?\.exe)') { $Matches[1] } else { $null }
     if ($exe -and $exe -notmatch $sysRx -and $exe -notmatch $infraRx) {
@@ -259,12 +280,20 @@ elseif ($null -ne $ExpectedBackupTime) {
     else { $verdict = 'KHÔNG ĐẠT'; $reasons += "File mới nhất ($(Format-Dt $latest.LastWriteTime)) cũ hơn mốc cho phép ($(Format-Dt $minOk))" }
 } else { $verdict = 'CẦN ĐỐI CHIẾU'; $reasons += 'Chưa nhập giờ backup, cần đối chiếu tay với giờ của bản backup' }
 if ($stopped.Count) { $reasons += 'Ghi chú: service tự chạy nhưng đang dừng: ' + (($stopped | ForEach-Object Name) -join ', ') }
+if ($null -ne $ExpectedBackupTime -and $snapTime -and $snapTime -gt $ExpectedBackupTime.AddHours(2)) {
+    if ($verdict -eq 'ĐẠT') { $verdict = 'CẦN ĐỐI CHIẾU' }
+    $reasons += "Thời điểm chụp ($(Format-Dt $snapTime)) mới hơn giờ backup khai báo ($(Format-Dt $ExpectedBackupTime)) - kiểm tra lại giờ của bản backup"
+}
+if ($null -ne $ExpectedBackupTime -and $latest -and $latest.LastWriteTime -gt $ExpectedBackupTime.AddHours(2)) {
+    if ($verdict -eq 'ĐẠT') { $verdict = 'CẦN ĐỐI CHIẾU' }
+    $reasons += "File mới nhất ($(Format-Dt $latest.LastWriteTime)) mới hơn giờ backup khai báo - kiểm tra lại giờ của bản backup"
+}
 $color = @{ 'ĐẠT' = '#1a7f37'; 'KHÔNG ĐẠT' = '#cf222e'; 'CẦN ĐỐI CHIẾU' = '#9a6700' }[$verdict]
 
 # ---------------- 6. Xuất báo cáo ----------------
 $summary = [pscustomobject]@{
     Server = $env:COMPUTERNAME; SqlServerName = '(không có SQL - kiểm tra file)'; IP = $ips
-    CheckedAt = Format-Dt $checkedAt; RestoreBoot = Format-Dt $boot; SnapshotPoint = Format-Dt $snapTime
+    CheckedAt = Format-Dt $checkedAt; RestoreBoot = Format-Dt $restoreBoot; SnapshotPoint = Format-Dt $snapTime
     ExpectedBackup = Format-Dt $ExpectedBackupTime; LatestData = if ($latest) { Format-Dt $latest.LastWriteTime } else { '' }
     LatestSource = if ($latest) { $latest.FullName } else { '' }; Databases = '-'
     Verdict = $verdict; Reasons = $reasons -join ' | '; CheckedBy = "$env:USERDOMAIN\$env:USERNAME"
@@ -293,7 +322,8 @@ th{background:#f6f8fa} td.n{text-align:right} .kv td:first-child{width:260px;bac
 </style></head><body>
 <h1>BIÊN BẢN KIỂM TRA KHÔI PHỤC BACKUP SERVER</h1>
 <div>Ngày kiểm tra: <b>$(Enc $checkedAt)</b> &nbsp;|&nbsp; Người kiểm tra: <b>$(Enc $summary.CheckedBy)</b> &nbsp;|&nbsp; Loại: <b>server không có SQL - kiểm tra theo file</b></div>
-<p><span class="verdict">KẾT LUẬN: $verdict</span></p>
+<p><span class="verdict">KẾT LUẬN SƠ BỘ (trên bản restore): $verdict</span></p>
+<p><b>Kết luận cuối cùng = kết quả chạy file đối chiếu trên SERVER CHÍNH (mục 4 + phụ lục ảnh).</b></p>
 <p>$((($reasons | ForEach-Object { Enc $_ }) -join '<br>'))</p>
 
 <h2>1. Thông tin server restore</h2>
@@ -301,7 +331,7 @@ th{background:#f6f8fa} td.n{text-align:right} .kv td:first-child{width:260px;bac
 <tr><td>Tên máy (Windows)</td><td>$(Enc $env:COMPUTERNAME)</td></tr>
 <tr><td>IP</td><td>$(Enc $ips)</td></tr>
 <tr><td>Hệ điều hành</td><td>$(Enc $os.Caption)</td></tr>
-<tr><td>Giờ khởi động sau restore</td><td>$(Enc $boot)</td></tr>
+<tr><td>Khởi động lần đầu sau restore</td><td>$(Enc $restoreBoot) <small>($(Enc $rb.How); sau đó khởi động lại $($rb.LaterBoots) lần, lần gần nhất $(Enc $boot))</small></td></tr>
 <tr><td>Thời điểm chụp backup (sự kiện Windows cuối cùng trước restore)</td><td><b>$(Enc $snapTime)</b></td></tr>
 <tr><td>Giờ của bản backup (khai báo)</td><td>$(Enc $ExpectedBackupTime)</td></tr>
 <tr><td>File mới nhất trong bản backup</td><td><b>$(Enc $summary.LatestData)</b> &nbsp; ($(Enc $summary.LatestSource))</td></tr>
@@ -344,7 +374,7 @@ $html | Out-File $reportPath -Encoding utf8
 Stop-Transcript | Out-Null
 
 Write-Host ''
-Write-Host "KET LUAN: $verdict   | File moi nhat: $(Format-Dt $latest.LastWriteTime)   | Snapshot: $(Format-Dt $snapTime)" -ForegroundColor Yellow
+Write-Host "KET LUAN SO BO (tren ban restore): $verdict - CHUA doi chieu server chinh   | File moi nhat: $(Format-Dt $latest.LastWriteTime)   | Snapshot: $(Format-Dt $snapTime)" -ForegroundColor Yellow
 Write-Host "Bao cao: $reportPath" -ForegroundColor Green
 Write-Host "Buoc tiep: chep doi-chieu-server-chinh.ps1 sang SERVER CHINH, chay: powershell -ExecutionPolicy Bypass -File .\doi-chieu-server-chinh.ps1" -ForegroundColor Green
 Start-Process $reportPath
