@@ -30,6 +30,8 @@ param(
     [int]$ToleranceHours = 24,
     [switch]$CheckDb,
     [switch]$NoSafety,
+    [switch]$Confirmed,          # run.ps1 da hoi xac nhan RESTORE
+    [string]$Tag = '',            # hau to ten thu muc bao cao
     [int]$TopColumns = 5,
     [int]$MaxColumnsPerDb = 40,
     [int64]$MaxScanRows = 100000,   # bảng không có index trên cột ngày: chỉ đọc nếu nhỏ hơn mức này
@@ -44,7 +46,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 Write-Host ''
 Write-Host '!!! Script nay TAT SQL Agent / Veeam tren may dang chay. CHI chay tren SERVER RESTORE, KHONG chay tren server chinh.' -ForegroundColor Red
 Write-Host "    May hien tai: $env:COMPUTERNAME" -ForegroundColor Yellow
-if (-not $NoSafety -and (Read-Host 'Day la SERVER RESTORE? Go RESTORE de tiep tuc') -cne 'RESTORE') {
+if (-not $NoSafety -and -not $Confirmed -and (Read-Host 'Day la SERVER RESTORE? Go RESTORE de tiep tuc') -cne 'RESTORE') {
     Write-Host 'Da huy. Khong thay doi gi.' -ForegroundColor Yellow; return
 }
 $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -58,7 +60,7 @@ if (-not $PSBoundParameters.ContainsKey('ExpectedBackupTime')) {
     }
 }
 $checkedAt = Get-Date
-$outDir = Join-Path $OutRoot ("RestoreCheck_{0}_{1}" -f $env:COMPUTERNAME, $checkedAt.ToString('yyyyMMdd_HHmm'))
+$outDir = Join-Path $OutRoot ("RestoreCheck_{0}_{1}{2}" -f $env:COMPUTERNAME, $checkedAt.ToString('yyyyMMdd_HHmm'), $Tag)
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 Start-Transcript -Path (Join-Path $outDir 'log.txt') | Out-Null
 

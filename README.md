@@ -14,7 +14,7 @@ Older Windows Server (TLS error):
 [Net.ServicePointManager]::SecurityProtocol='Tls12'; irm https://raw.githubusercontent.com/script-vn/restore-verify/main/run.ps1 | iex
 ```
 
-The script asks for the backup time and SQL login if Windows auth is not sysadmin. Quick mode by default (indexed date columns only); add DBCC CHECKDB with `-CheckDb` when running the file directly.
+It detects SQL Server / IIS / application services and shows a menu: 1 = database check, 2 = file check, 3 = both, 4 = only stop risky services (Enter = suggested). Then it asks for the backup time, and for a SQL login if Windows auth is not sysadmin. Quick mode by default (indexed date columns only); add DBCC CHECKDB with `-CheckDb` when running the file directly.
 
 ## What it does
 

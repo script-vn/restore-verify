@@ -24,6 +24,8 @@ param(
     [int]$Samples = 10,
     [int]$MaxSampleMB = 200,
     [switch]$NoSafety,
+    [switch]$Confirmed,          # run.ps1 da hoi xac nhan RESTORE
+    [string]$Tag = '',            # hau to ten thu muc bao cao
     [string]$OutRoot = [Environment]::GetFolderPath('Desktop')
 )
 $ErrorActionPreference = 'Stop'
@@ -33,7 +35,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 Write-Host ''
 Write-Host '!!! Script nay TAT Veeam / cloudbase-init / Zabbix tren may dang chay. CHI chay tren SERVER RESTORE, KHONG chay tren server chinh.' -ForegroundColor Red
 Write-Host "    May hien tai: $env:COMPUTERNAME  (che do: server KHONG co SQL - kiem tra theo FILE)" -ForegroundColor Yellow
-if (-not $NoSafety -and (Read-Host 'Day la SERVER RESTORE? Go RESTORE de tiep tuc') -cne 'RESTORE') {
+if (-not $NoSafety -and -not $Confirmed -and (Read-Host 'Day la SERVER RESTORE? Go RESTORE de tiep tuc') -cne 'RESTORE') {
     Write-Host 'Da huy. Khong thay doi gi.' -ForegroundColor Yellow; return
 }
 $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -47,7 +49,7 @@ if (-not $PSBoundParameters.ContainsKey('ExpectedBackupTime')) {
     }
 }
 $checkedAt = Get-Date
-$outDir = Join-Path $OutRoot ("RestoreCheck_{0}_{1}" -f $env:COMPUTERNAME, $checkedAt.ToString('yyyyMMdd_HHmm'))
+$outDir = Join-Path $OutRoot ("RestoreCheck_{0}_{1}{2}" -f $env:COMPUTERNAME, $checkedAt.ToString('yyyyMMdd_HHmm'), $Tag)
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 Start-Transcript -Path (Join-Path $outDir 'log.txt') | Out-Null
 
